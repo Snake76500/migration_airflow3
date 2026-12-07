@@ -71,6 +71,11 @@ class TestMigrationEngine(unittest.TestCase):
         self.assertFalse(backup_root.exists())
         self.assertIsNone(engine.rollback())
 
+        # Verify an orphaned/empty .airflow_migration_backups directory is also cleaned up on rollback
+        backup_root.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(engine.rollback())
+        self.assertFalse(backup_root.exists())
+
         # Verify DAG file was restored to original
         with open(dag_file, "r", encoding="utf-8") as f:
             restored_content = f.read()

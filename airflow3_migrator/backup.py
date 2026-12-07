@@ -78,6 +78,8 @@ class BackupManager:
         """Restores files from the most recent backup and removes it. Returns number of restored files."""
         backups = self.list_backups()
         if not backups:
+            if self.backup_dir.exists():
+                shutil.rmtree(self.backup_dir)
             return None
 
         latest = backups[0]
