@@ -75,7 +75,7 @@ class BackupManager:
         return backups
 
     def restore_latest(self) -> Optional[int]:
-        """Restores files from the most recent backup. Returns number of restored files."""
+        """Restores files from the most recent backup and removes it. Returns number of restored files."""
         backups = self.list_backups()
         if not backups:
             return None
@@ -91,5 +91,9 @@ class BackupManager:
                 orig.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, orig)
                 restored_count += 1
+
+        # Remove the backup snapshot and its parent .airflow_migration_backups directory
+        if self.backup_dir.exists():
+            shutil.rmtree(self.backup_dir)
 
         return restored_count

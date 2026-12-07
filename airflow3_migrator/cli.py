@@ -193,7 +193,7 @@ def handle_rollback(args: argparse.Namespace) -> int:
     if restored is None:
         print("❌ Aucune sauvegarde trouvée à restaurer.")
         return 1
-    print(f"✅ Restauration effectuée avec succès : {restored} fichier(s) restaurés depuis la dernière sauvegarde.")
+    print(f"✅ Restauration effectuée avec succès : {restored} fichier(s) restaurés et sauvegarde supprimée.")
     return 0
 
 

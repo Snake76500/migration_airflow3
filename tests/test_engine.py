@@ -57,9 +57,19 @@ class TestMigrationEngine(unittest.TestCase):
         self.assertIn("EmptyOperator", dag_content)
         self.assertIn("logical_date", dag_content)
 
-        # 2. Rollback
+        # 2. Rollback (even with leftover metadata files like .DS_Store in .airflow_migration_backups)
+        backup_path = Path(summary.backup_path)
+        backup_root = Path(self.project_path) / ".airflow_migration_backups"
+        self.assertTrue(backup_path.exists())
+        (backup_root / ".DS_Store").write_text("", encoding="utf-8")
+
         restored_count = engine.rollback()
         self.assertEqual(restored_count, summary.files_modified)
+
+        # Verify backup snapshot and parent .airflow_migration_backups directory were removed
+        self.assertFalse(backup_path.exists())
+        self.assertFalse(backup_root.exists())
+        self.assertIsNone(engine.rollback())
 
         # Verify DAG file was restored to original
         with open(dag_file, "r", encoding="utf-8") as f:
