@@ -120,14 +120,19 @@ class SQLAlchemyMigrationRule(BaseRule):
                 if node.args:
                     first_arg = node.args[0]
                     # Check if argument is a string literal or f-string and not wrapped in text(...)
-                    if isinstance(first_arg, (ast.Constant, ast.JoinedStr)):
+                    if isinstance(first_arg, ast.JoinedStr) or (
+                        isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str)
+                    ):
                         line_idx = node.lineno - 1
                         line_content = lines[line_idx] if line_idx < len(lines) else ""
                         raw_arg = ast.get_source_segment(content, first_arg) or ast.unparse(first_arg)
 
                         # Check if already wrapped in text
                         if not raw_arg.strip().startswith("text("):
-                            suggested = line_content.replace(raw_arg, f"text({raw_arg})", 1)
+                            if raw_arg in line_content:
+                                suggested = line_content.replace(raw_arg, f"text({raw_arg})", 1)
+                            else:
+                                suggested = f"text({raw_arg})"
                             issues.append(
                                 MigrationIssue(
                                     rule_id="SQLA20_RAW_SQL_TEXT",
@@ -200,50 +205,73 @@ class SQLAlchemyMigrationRule(BaseRule):
                     lines[idx] = issue.suggested_code + ("\n" if has_nl else "")
                     applied.append(issue)
 
-        # Fix raw SQL in execute()
-        raw_sql_issues = [i for i in issues if i.auto_fixable and i.rule_id == "SQLA20_RAW_SQL_TEXT"]
+        # Fix raw SQL in execute() using the full AST (handles indented and multi-line calls)
+        raw_sql_issues = {
+            (i.line_number, i.column): i
+            for i in issues
+            if i.auto_fixable and i.rule_id == "SQLA20_RAW_SQL_TEXT"
+        }
         if raw_sql_issues:
-            # Sort in reverse line order
-            raw_sql_issues.sort(key=lambda x: x.line_number, reverse=True)
-            for issue in raw_sql_issues:
-                idx = issue.line_number - 1
-                if idx < len(lines):
-                    has_nl = lines[idx].endswith("\n")
-                    # Replace in that line
-                    node_tree = ast.parse(lines[idx])
-                    for subnode in ast.walk(node_tree):
-                        if (
-                            isinstance(subnode, ast.Call)
-                            and isinstance(subnode.func, ast.Attribute)
-                            and subnode.func.attr == "execute"
-                            and subnode.args
-                        ):
-                            first_arg = subnode.args[0]
-                            if isinstance(first_arg, (ast.Constant, ast.JoinedStr)):
-                                arg_str = ast.get_source_segment(lines[idx], first_arg) or ast.unparse(first_arg)
-                                if not arg_str.strip().startswith("text("):
-                                    lines[idx] = lines[idx].replace(arg_str, f"text({arg_str})", 1)
-                                    applied.append(issue)
+            raw_sql_edits: List[Tuple[ast.AST, MigrationIssue]] = []
+            for subnode in ast.walk(tree):
+                if (
+                    isinstance(subnode, ast.Call)
+                    and isinstance(subnode.func, ast.Attribute)
+                    and subnode.func.attr == "execute"
+                    and subnode.args
+                ):
+                    issue = raw_sql_issues.get((subnode.lineno, subnode.col_offset))
+                    if issue is None:
+                        continue
+                    first_arg = subnode.args[0]
+                    if (
+                        isinstance(first_arg, ast.JoinedStr)
+                        or (isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str))
+                    ) and first_arg.end_lineno is not None and first_arg.end_col_offset is not None:
+                        raw_sql_edits.append((first_arg, issue))
+
+            # Apply from bottom-right to top-left so line/column offsets remain valid
+            raw_sql_edits.sort(key=lambda item: (item[0].lineno, item[0].col_offset), reverse=True)
+
+            def _insert_at_byte_offset(line: str, byte_offset: int, insertion: str) -> str:
+                line_bytes = line.encode("utf-8")
+                return (
+                    line_bytes[:byte_offset].decode("utf-8")
+                    + insertion
+                    + line_bytes[byte_offset:].decode("utf-8")
+                )
+
+            applied_raw_sql = False
+            for first_arg, issue in raw_sql_edits:
+                start_idx = first_arg.lineno - 1
+                end_idx = first_arg.end_lineno - 1
+                if start_idx < len(lines) and end_idx < len(lines):
+                    lines[end_idx] = _insert_at_byte_offset(lines[end_idx], first_arg.end_col_offset, ")")
+                    lines[start_idx] = _insert_at_byte_offset(lines[start_idx], first_arg.col_offset, "text(")
+                    applied.append(issue)
+                    applied_raw_sql = True
 
             # Ensure 'from sqlalchemy import text' is present
-            interim_code = "".join(lines)
-            try:
-                tree_after = ast.parse(interim_code)
-                has_text_import = any(
-                    isinstance(n, ast.ImportFrom)
-                    and n.module in ("sqlalchemy", "sqlalchemy.sql")
-                    and any(a.name == "text" for a in n.names)
-                    for n in ast.walk(tree_after)
-                )
-                if not has_text_import:
-                    # Find insertion point
-                    last_import_line = max(
-                        (n.end_lineno for n in ast.walk(tree_after) if isinstance(n, (ast.Import, ast.ImportFrom))),
-                        default=0,
+            if applied_raw_sql:
+                interim_code = "".join(lines)
+                try:
+                    tree_after = ast.parse(interim_code)
+                    has_text_import = any(
+                        isinstance(n, ast.ImportFrom)
+                        and n.module in ("sqlalchemy", "sqlalchemy.sql")
+                        and any(a.name == "text" for a in n.names)
+                        for n in ast.walk(tree_after)
                     )
-                    lines.insert(last_import_line, "from sqlalchemy import text\n")
-            except SyntaxError:
-                pass
+                    if not has_text_import:
+                        interim_lines = interim_code.splitlines(keepends=True)
+                        last_import_line = max(
+                            (n.end_lineno for n in ast.walk(tree_after) if isinstance(n, (ast.Import, ast.ImportFrom))),
+                            default=0,
+                        )
+                        interim_lines.insert(last_import_line, "from sqlalchemy import text\n")
+                        lines = interim_lines
+                except SyntaxError:
+                    pass
 
         result = "".join(lines)
         if self.dual_compat and any(i.rule_id == "SQLA20_DECLARATIVE_BASE" for i in applied):

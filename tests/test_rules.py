@@ -285,6 +285,39 @@ class TestMigrationRules(unittest.TestCase):
         self.assertEqual(len(engine_issues), 2)
         self.assertTrue(any(i.rule_id == "SQLA20_ENGINE_EXECUTE" for i in engine_issues))
 
+    def test_sqlalchemy_raw_sql_indented_and_multiline(self):
+        import ast
+
+        rule = SQLAlchemyMigrationRule(dual_compat=False)
+        code = (
+            "def run_query(connection, table):\n"
+            "    sql_result = connection.execute(\n"
+            '        "SELECT * FROM users"\n'
+            "    )\n"
+            "    multi = connection.execute(\n"
+            '        """\n'
+            "        SELECT 'é'\n"
+            "        FROM users\n"
+            '        """\n'
+            "    )\n"
+            '    fstr = connection.execute(f"SELECT * FROM {table}")\n'
+            "    non_str = connection.execute(None)\n"
+            "    return sql_result, multi, fstr, non_str\n"
+        )
+        issues = rule.analyze(code, "task.py")
+        self.assertEqual(len(issues), 3)
+        self.assertTrue(all(i.rule_id == "SQLA20_RAW_SQL_TEXT" for i in issues))
+
+        fixed, applied = rule.fix(code, "task.py")
+        self.assertEqual(len(applied), 3)
+        self.assertIn("from sqlalchemy import text", fixed)
+        self.assertIn('        text("SELECT * FROM users")', fixed)
+        self.assertIn('        text("""\n        SELECT \'é\'\n        FROM users\n        """)', fixed)
+        self.assertIn('    fstr = connection.execute(text(f"SELECT * FROM {table}"))', fixed)
+        self.assertIn("    non_str = connection.execute(None)", fixed)
+        # Ensure output is valid Python syntax
+        ast.parse(fixed)
+
     def test_dual_compat_sqlalchemy_imports(self):
         # 1. Via SQLAlchemyMigrationRule directly
         rule = SQLAlchemyMigrationRule(dual_compat=True)
