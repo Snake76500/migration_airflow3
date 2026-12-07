@@ -270,25 +270,7 @@ class ProductActionMigrationRule(BaseRule):
             missing_imports.append("from bp2i_airflow_library.version_compat import AIRFLOW_V_3_0_PLUS\n")
 
         if missing_imports:
-            # Find the best insertion line
-            last_import_line = 0
-            for n in ast.walk(tree_after):
-                if isinstance(n, (ast.Import, ast.ImportFrom)):
-                    if n.end_lineno and n.end_lineno > last_import_line:
-                        last_import_line = n.end_lineno
-
-            if last_import_line > 0:
-                lines[last_import_line:last_import_line] = missing_imports
-            else:
-                # Check for module docstring
-                docstring_end = 0
-                if tree_after.body and isinstance(tree_after.body[0], ast.Expr) and isinstance(tree_after.body[0].value, ast.Constant):
-                    docstring_end = tree_after.body[0].end_lineno or 1
-
-                if docstring_end > 0:
-                    lines[docstring_end:docstring_end] = ["\n"] + missing_imports
-                else:
-                    lines[0:0] = missing_imports
+            interim_code = self.insert_top_level_imports(interim_code, missing_imports)
 
         applied.extend([i for i in issues if i.auto_fixable])
-        return "".join(lines), applied
+        return interim_code, applied

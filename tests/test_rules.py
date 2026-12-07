@@ -264,6 +264,64 @@ class TestMigrationRules(unittest.TestCase):
         fixed_assign, applied_assign = rule.fix(code_assign, "dag.py")
         self.assertIn('action_id=Path(__file__).stem.replace(".v1.", ".v2")', fixed_assign)
 
+    def test_imports_inserted_at_top_not_middle_of_file(self):
+        import ast
+
+        # ProductActionMigrationRule with local import inside a function and late mid-file import
+        pa_rule = ProductActionMigrationRule()
+        code = (
+            '"""DAG docstring."""\n'
+            "\n"
+            "import os\n"
+            "from bp2i_airflow_library.product_action import product_action\n"
+            "\n"
+            "DAG_ID = 'my_dag'\n"
+            "\n"
+            "def helper():\n"
+            "    import json\n"
+            "    return json.dumps({})\n"
+            "\n"
+            "import sys\n"
+            "\n"
+            "@product_action(\n"
+            '    action_id="my_action",\n'
+            "    payload=yyy,\n"
+            ")\n"
+            "def my_task():\n"
+            "    pass\n"
+        )
+        fixed, _ = pa_rule.fix(code, "dag.py")
+        ast.parse(fixed)
+
+        lines = fixed.splitlines()
+        path_idx = lines.index("from pathlib import Path")
+        env_idx = lines.index("from bp2i_airflow_library.config import ENVIRONMENT")
+        dag_id_idx = lines.index("DAG_ID = 'my_dag'")
+        local_import_idx = lines.index("    import json")
+        late_import_idx = lines.index("import sys")
+
+        self.assertLess(path_idx, dag_id_idx)
+        self.assertLess(env_idx, dag_id_idx)
+        self.assertLess(path_idx, local_import_idx)
+        self.assertLess(env_idx, late_import_idx)
+
+        # SQLAlchemyMigrationRule with local import inside a function
+        sqla_rule = SQLAlchemyMigrationRule(dual_compat=False)
+        sqla_code = (
+            "import logging\n"
+            "\n"
+            "def run_query(conn):\n"
+            "    import json\n"
+            '    return conn.execute("SELECT 1")\n'
+        )
+        sqla_fixed, _ = sqla_rule.fix(sqla_code, "task.py")
+        ast.parse(sqla_fixed)
+        sqla_lines = sqla_fixed.splitlines()
+        self.assertLess(
+            sqla_lines.index("from sqlalchemy import text"),
+            sqla_lines.index("def run_query(conn):"),
+        )
+
     def test_sqlalchemy_2_migration(self):
         rule = SQLAlchemyMigrationRule(dual_compat=False)
         code = (

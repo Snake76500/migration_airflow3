@@ -97,6 +97,92 @@ class BaseRule(ABC):
         """
         pass
 
+    @staticmethod
+    def _is_top_level_import_block(node: ast.stmt) -> bool:
+        """
+        Returns True if a top-level AST statement is an import or a compat
+        try/except / if block that only contains imports or AIRFLOW_V_3_0_PLUS setup.
+        """
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return True
+
+        def _is_import_only_stmt(stmt: ast.stmt) -> bool:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+                return True
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "AIRFLOW_V_3_0_PLUS" for t in stmt.targets
+            ):
+                return True
+            if isinstance(stmt, ast.If):
+                return all(_is_import_only_stmt(s) for s in stmt.body + stmt.orelse)
+            if isinstance(stmt, ast.Try):
+                handler_stmts = [s for h in stmt.handlers for s in h.body]
+                return all(_is_import_only_stmt(s) for s in stmt.body + handler_stmts + stmt.orelse + stmt.finalbody)
+            return False
+
+        if isinstance(node, (ast.If, ast.Try)):
+            return _is_import_only_stmt(node)
+        return False
+
+    def insert_top_level_imports(self, content: str, import_lines: List[str]) -> str:
+        """
+        Inserts top-level import lines at the end of the file's leading import block
+        (never inside functions/classes or after executable code in the middle of the file).
+        """
+        if not import_lines:
+            return content
+
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return content
+
+        lines = content.splitlines(keepends=True)
+        normalized_imports = [line if line.endswith("\n") else line + "\n" for line in import_lines]
+
+        docstring_end = 0
+        last_top_import_line = 0
+
+        for idx, stmt in enumerate(tree.body):
+            # Leading module docstring
+            if (
+                idx == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                docstring_end = stmt.end_lineno or stmt.lineno
+                continue
+
+            if self._is_top_level_import_block(stmt):
+                end_line = stmt.end_lineno or stmt.lineno
+                if end_line > last_top_import_line:
+                    last_top_import_line = end_line
+            else:
+                # Stop at the first non-import top-level statement so imports
+                # are never inserted in the middle of the file.
+                break
+
+        if last_top_import_line > 0:
+            if last_top_import_line <= len(lines) and not lines[last_top_import_line - 1].endswith("\n"):
+                lines[last_top_import_line - 1] += "\n"
+            lines[last_top_import_line:last_top_import_line] = normalized_imports
+        elif docstring_end > 0:
+            if docstring_end <= len(lines) and not lines[docstring_end - 1].endswith("\n"):
+                lines[docstring_end - 1] += "\n"
+            lines[docstring_end:docstring_end] = ["\n"] + normalized_imports
+        else:
+            insert_idx = 0
+            while insert_idx < len(lines) and (
+                lines[insert_idx].startswith("#!")
+                or "coding:" in lines[insert_idx]
+                or "coding=" in lines[insert_idx]
+            ):
+                insert_idx += 1
+            lines[insert_idx:insert_idx] = normalized_imports
+
+        return "".join(lines)
+
     def ensure_airflow_v3_compat_import(self, content: str) -> str:
         """
         Ensures that AIRFLOW_V_3_0_PLUS compatibility flag is imported or defined
@@ -124,13 +210,31 @@ class BaseRule(ABC):
         )
 
         lines = content.splitlines(keepends=True)
-        docstring_end = 0
-        if tree.body and isinstance(tree.body[0], ast.Expr) and isinstance(tree.body[0].value, ast.Constant):
-            docstring_end = tree.body[0].end_lineno or 1
+        insert_after = 0
+        for idx, stmt in enumerate(tree.body):
+            if (
+                idx == 0
+                and isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                insert_after = stmt.end_lineno or stmt.lineno
+                continue
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+                insert_after = stmt.end_lineno or stmt.lineno
+                continue
+            break
 
-        if docstring_end > 0:
-            lines.insert(docstring_end, "\n" + compat_header + "\n")
+        if insert_after > 0:
+            lines.insert(insert_after, "\n" + compat_header + "\n")
         else:
-            lines.insert(0, compat_header + "\n")
+            insert_idx = 0
+            while insert_idx < len(lines) and (
+                lines[insert_idx].startswith("#!")
+                or "coding:" in lines[insert_idx]
+                or "coding=" in lines[insert_idx]
+            ):
+                insert_idx += 1
+            lines.insert(insert_idx, compat_header + "\n")
 
         return "".join(lines)

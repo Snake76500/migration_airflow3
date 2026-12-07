@@ -263,13 +263,10 @@ class SQLAlchemyMigrationRule(BaseRule):
                         for n in ast.walk(tree_after)
                     )
                     if not has_text_import:
-                        interim_lines = interim_code.splitlines(keepends=True)
-                        last_import_line = max(
-                            (n.end_lineno for n in ast.walk(tree_after) if isinstance(n, (ast.Import, ast.ImportFrom))),
-                            default=0,
+                        interim_code = self.insert_top_level_imports(
+                            interim_code, ["from sqlalchemy import text\n"]
                         )
-                        interim_lines.insert(last_import_line, "from sqlalchemy import text\n")
-                        lines = interim_lines
+                        lines = interim_code.splitlines(keepends=True)
                 except SyntaxError:
                     pass
 
