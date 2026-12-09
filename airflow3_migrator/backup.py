@@ -2,6 +2,7 @@
 Backup and Rollback Manager for Airflow migration.
 """
 
+import hashlib
 import json
 import shutil
 import time
@@ -12,13 +13,20 @@ from typing import List, Dict, Optional
 class BackupManager:
     """Manages snapshots of files prior to migration for safe rollbacks."""
 
-    def __init__(self, workspace_root: str):
+    def __init__(self, workspace_root: str, backup_root: Optional[str] = None):
         self.workspace_root = Path(workspace_root).resolve()
-        self.backup_dir = self.workspace_root / ".airflow_migration_backups"
+        self.backup_root = (
+            Path(backup_root).resolve()
+            if backup_root is not None
+            else (Path.home() / ".airflow_migration_backups")
+        )
+        project_hash = hashlib.sha256(str(self.workspace_root).encode("utf-8")).hexdigest()[:12]
+        project_name = self.workspace_root.name or "root"
+        self.backup_dir = self.backup_root / f"{project_name}_{project_hash}"
 
     def create_backup(self, files_to_backup: List[str]) -> Path:
         """
-        Creates a timestamped snapshot of specified files.
+        Creates a timestamped snapshot of specified files under ~/.airflow_migration_backups.
         Returns the path to the created backup directory.
         """
         timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -28,6 +36,7 @@ class BackupManager:
         manifest: Dict[str, any] = {
             "timestamp": timestamp,
             "created_at": time.asctime(),
+            "workspace_root": str(self.workspace_root),
             "files": [],
         }
 
@@ -74,12 +83,20 @@ class BackupManager:
                         pass
         return backups
 
+    def _cleanup_backup_dirs(self) -> None:
+        """Removes this project's backup directory and the root backup dir if empty."""
+        if self.backup_dir.exists():
+            shutil.rmtree(self.backup_dir)
+        if self.backup_root.exists():
+            remaining = [p for p in self.backup_root.iterdir() if p.name != ".DS_Store"]
+            if not remaining:
+                shutil.rmtree(self.backup_root)
+
     def restore_latest(self) -> Optional[int]:
         """Restores files from the most recent backup and removes it. Returns number of restored files."""
         backups = self.list_backups()
         if not backups:
-            if self.backup_dir.exists():
-                shutil.rmtree(self.backup_dir)
+            self._cleanup_backup_dirs()
             return None
 
         latest = backups[0]
@@ -94,8 +111,5 @@ class BackupManager:
                 shutil.copy2(src, orig)
                 restored_count += 1
 
-        # Remove the backup snapshot and its parent .airflow_migration_backups directory
-        if self.backup_dir.exists():
-            shutil.rmtree(self.backup_dir)
-
+        self._cleanup_backup_dirs()
         return restored_count

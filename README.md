@@ -28,7 +28,7 @@ Un outil complet en Python conçu pour scanner un projet Apache Airflow complet,
   - **Console ANSI** : Synthèse immédiate avec indicateurs visuels et compteurs de sévérité.
   - **HTML interactif** : Tableau de bord moderne avec cartes de métriques, tableaux dépliables et diffs syntaxiques.
   - **Markdown & JSON** : Idéal pour les pull requests GitHub/GitLab et l'automatisation.
-- **Sécurité et Rollback** : Création automatique d'un snapshot horodaté (`.airflow_migration_backups/`) avant toute écriture sur le disque. Possibilité de revenir en arrière en une commande.
+- **Sécurité et Rollback** : Création automatique d'un snapshot horodaté dans le répertoire home (`~/.airflow_migration_backups/`) avant toute écriture sur le disque, sans polluer le dépôt Git du projet. Possibilité de revenir en arrière en une commande (avec suppression automatique de la sauvegarde).
 - **Zéro dépendance obligatoire** : Développé entièrement avec la bibliothèque standard Python 3.9+ (fonctionne immédiatement sur n'importe quel conteneur ou machine sans installer 50 paquets).
 
 ---

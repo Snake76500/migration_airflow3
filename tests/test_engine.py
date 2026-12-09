@@ -6,6 +6,7 @@ import unittest
 import tempfile
 import shutil
 from pathlib import Path
+from unittest.mock import patch
 from airflow3_migrator.engine import MigrationEngine
 from airflow3_migrator.backup import BackupManager
 
@@ -14,6 +15,11 @@ class TestMigrationEngine(unittest.TestCase):
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
+        self.fake_home = Path(self.temp_dir) / "home"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self.home_patcher = patch.object(Path, "home", return_value=self.fake_home)
+        self.home_patcher.start()
+
         self.fixtures_dir = Path(__file__).parent / "fixtures"
 
         # Copy fixtures to temp directory for testing modifications
@@ -21,6 +27,7 @@ class TestMigrationEngine(unittest.TestCase):
         self.project_path = str(Path(self.temp_dir) / "project")
 
     def tearDown(self):
+        self.home_patcher.stop()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_analyze_fixtures_detects_issues(self):
@@ -57,23 +64,26 @@ class TestMigrationEngine(unittest.TestCase):
         self.assertIn("EmptyOperator", dag_content)
         self.assertIn("logical_date", dag_content)
 
-        # 2. Rollback (even with leftover metadata files like .DS_Store in .airflow_migration_backups)
+        # 2. Rollback: verify backup is stored under ~/.airflow_migration_backups and NOT inside the project
         backup_path = Path(summary.backup_path)
-        backup_root = Path(self.project_path) / ".airflow_migration_backups"
+        backup_root = self.fake_home / ".airflow_migration_backups"
         self.assertTrue(backup_path.exists())
+        self.assertTrue(str(backup_path).startswith(str(backup_root)))
+        self.assertFalse((Path(self.project_path) / ".airflow_migration_backups").exists())
         (backup_root / ".DS_Store").write_text("", encoding="utf-8")
 
         restored_count = engine.rollback()
         self.assertEqual(restored_count, summary.files_modified)
 
-        # Verify backup snapshot and parent .airflow_migration_backups directory were removed
+        # Verify backup snapshot and parent ~/.airflow_migration_backups directory were removed
         self.assertFalse(backup_path.exists())
         self.assertFalse(backup_root.exists())
         self.assertIsNone(engine.rollback())
 
-        # Verify an orphaned/empty .airflow_migration_backups directory is also cleaned up on rollback
-        backup_root.mkdir(parents=True, exist_ok=True)
+        # Verify an orphaned/empty project backup directory is also cleaned up on rollback
+        engine.backup_mgr.backup_dir.mkdir(parents=True, exist_ok=True)
         self.assertIsNone(engine.rollback())
+        self.assertFalse(engine.backup_mgr.backup_dir.exists())
         self.assertFalse(backup_root.exists())
 
         # Verify DAG file was restored to original
@@ -82,6 +92,30 @@ class TestMigrationEngine(unittest.TestCase):
 
         self.assertIn('schedule_interval="0 2 * * *"', restored_content)
         self.assertIn("DummyOperator", restored_content)
+
+    def test_backups_are_isolated_per_project_in_home(self):
+        project_b = Path(self.temp_dir) / "project_b"
+        shutil.copytree(self.fixtures_dir, project_b)
+
+        engine_a = MigrationEngine(self.project_path)
+        engine_b = MigrationEngine(str(project_b))
+
+        summary_a = engine_a.apply(create_backup=True)
+        summary_b = engine_b.apply(create_backup=True)
+
+        backup_a = Path(summary_a.backup_path)
+        backup_b = Path(summary_b.backup_path)
+        self.assertNotEqual(backup_a.parent, backup_b.parent)
+
+        # Rolling back project A removes A's backup but keeps B's backup intact
+        engine_a.rollback()
+        self.assertFalse(backup_a.exists())
+        self.assertTrue(backup_b.exists())
+
+        # Rolling back project B removes B's backup and cleans up ~/.airflow_migration_backups
+        engine_b.rollback()
+        self.assertFalse(backup_b.exists())
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
 
 if __name__ == "__main__":
