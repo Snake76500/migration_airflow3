@@ -202,6 +202,15 @@ python3 migrate.py check /chemin/vers/votre/projet --dual-compat
 
 ---
 
+### 6. Interface graphique (Web locale)
+Lancez une interface graphique locale dans votre navigateur (zéro dépendance externe) permettant de choisir le répertoire du projet, combiner toutes les options (`create-v2`, `--dual-compat`, `--v2-only`, sauvegarde/rollback, format de rapport…) et exécuter les actions directement :
+```bash
+python3 migrate.py gui /chemin/vers/votre/projet
+# Options : --port 8765  --no-browser
+```
+
+---
+
 ## 📂 Structure du projet
 
 ```

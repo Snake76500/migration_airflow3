@@ -9,6 +9,7 @@ from typing import Optional
 
 from .backup import BackupManager
 from .engine import MigrationEngine
+from .gui import launch_gui
 from .reporter import MigrationReporter
 from .v2_creator import create_v2_from_v1, find_v2_dirs, V2CreationResult
 
@@ -149,6 +150,15 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Vérifier en mode Airflow 3 pur (comportement par défaut)",
     )
+
+    # Command: gui (local web interface)
+    gui_parser = subparsers.add_parser(
+        "gui",
+        help="Lancer l'interface graphique web locale pour sélectionner les options et exécuter les actions",
+    )
+    gui_parser.add_argument("path", nargs="?", default=".", help="Chemin initial du projet (défaut: .)")
+    gui_parser.add_argument("--port", type=int, default=8765, help="Port HTTP local (défaut: 8765)")
+    gui_parser.add_argument("--no-browser", action="store_true", help="Ne pas ouvrir automatiquement le navigateur")
 
     return parser
 
@@ -401,6 +411,8 @@ def main(argv=None) -> int:
         return handle_rollback(args)
     elif args.command == "check":
         return handle_check(args)
+    elif args.command == "gui":
+        return launch_gui(initial_path=args.path, port=args.port, open_browser=not args.no_browser)
 
     return 0
 
