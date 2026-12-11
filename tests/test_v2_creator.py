@@ -191,6 +191,40 @@ class TestV2Creator(unittest.TestCase):
         self.assertNotIn("EmptyOperator", v1_restored)
         self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
+    def test_rollback_v2_only_keeps_apply_changes_and_apply_backup(self):
+        parser = create_parser()
+
+        # 1. Classic apply modifies v1 files
+        args_apply = parser.parse_args(["apply", str(self.project_root)])
+        self.assertEqual(handle_apply(args_apply), 0)
+
+        # Rollback --v2-only before any create-v2 does nothing and keeps apply backup
+        args_v2_only = parser.parse_args(["rollback", str(self.project_root), "--v2-only"])
+        self.assertEqual(handle_rollback(args_v2_only), 1)
+        self.assertTrue((self.fake_home / ".airflow_migration_backups").exists())
+
+        # 2. Followed by create-v2
+        args_create_v2 = parser.parse_args(["create-v2", str(self.project_root)])
+        self.assertEqual(handle_create_v2(args_create_v2), 0)
+        v2_a = self.project_root / "dags" / "product_a" / "v2"
+        self.assertTrue((v2_a / "my_dag.v2.py").exists())
+
+        # 3. Rollback --v2-only removes ONLY v2 dirs, keeps apply changes & apply backup
+        self.assertEqual(handle_rollback(args_v2_only), 0)
+        self.assertFalse(v2_a.exists())
+        self.assertFalse((self.project_root / "dags" / "domain" / "product_b" / "v2").exists())
+        v1_still_migrated = (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8")
+        self.assertIn("EmptyOperator", v1_still_migrated)
+        self.assertNotIn("DummyOperator", v1_still_migrated)
+        self.assertTrue((self.fake_home / ".airflow_migration_backups").exists())
+
+        # 4. A subsequent full rollback still restores the apply backup and cleans up
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+        v1_restored = (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8")
+        self.assertIn("DummyOperator", v1_restored)
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

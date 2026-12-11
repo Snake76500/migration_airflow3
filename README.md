@@ -174,11 +174,15 @@ else:
 ---
 
 ### 4. Restaurer une sauvegarde (Rollback)
-Si vous souhaitez annuler la dernière migration appliquée :
+Si vous souhaitez annuler la migration appliquée (et les répertoires `v2` éventuellement créés) :
 ```bash
+# Annule toutes les opérations sauvegardées (apply + create-v2)
 python3 migrate.py rollback /chemin/vers/votre/projet
+
+# Annule uniquement la création des répertoires v2 (conserve les modifications et la sauvegarde d'apply)
+python3 migrate.py rollback /chemin/vers/votre/projet --v2-only
 ```
-Tous les fichiers modifiés sont instantanément restaurés à leur état d'origine.
+Tous les fichiers modifiés sont instantanément restaurés à leur état d'origine et la sauvegarde est nettoyée.
 
 ---
 
