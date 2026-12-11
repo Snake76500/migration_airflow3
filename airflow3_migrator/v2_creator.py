@@ -111,6 +111,7 @@ def create_v2_from_v1(
         result.backup_path = backup_mgr.create_backup(
             overwritten_files,
             created_dirs=[str(v2_dir) for _, v2_dir in to_create],
+            backup_type="v2",
         )
 
     for v1_dir, v2_dir in to_create:

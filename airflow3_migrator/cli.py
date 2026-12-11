@@ -114,6 +114,14 @@ def create_parser() -> argparse.ArgumentParser:
     # Command: rollback (restore previous backup)
     rollback_parser = subparsers.add_parser("rollback", help="Restaurer la dernière sauvegarde de sécurité")
     rollback_parser.add_argument("path", nargs="?", default=".", help="Chemin du projet (défaut: .)")
+    rollback_parser.add_argument(
+        "--v2-only",
+        "--only-v2",
+        dest="only_v2",
+        action="store_true",
+        default=False,
+        help="Annuler uniquement la création des répertoires v2 (conserve les sauvegardes d'apply)",
+    )
 
     # Command: check (CI/CD mode)
     check_parser = subparsers.add_parser("check", help="Vérifier la conformité Airflow 3 (code retour > 0 si anomalie)")
@@ -278,12 +286,19 @@ def handle_apply(args: argparse.Namespace) -> int:
 
 
 def handle_rollback(args: argparse.Namespace) -> int:
+    only_v2 = getattr(args, "only_v2", False)
     engine = MigrationEngine(args.path)
-    restored = engine.rollback()
+    restored = engine.rollback(only_v2=only_v2)
     if restored is None:
-        print("❌ Aucune sauvegarde trouvée à restaurer.")
+        if only_v2:
+            print("❌ Aucune sauvegarde de création v2 trouvée à annuler.")
+        else:
+            print("❌ Aucune sauvegarde trouvée à restaurer.")
         return 1
-    print(f"✅ Restauration effectuée avec succès : {restored} fichier(s) restaurés et sauvegarde supprimée.")
+    if only_v2:
+        print(f"✅ Rollback v2 effectué avec succès : {restored} élément(s) v2 annulé(s) et sauvegarde v2 supprimée.")
+    else:
+        print(f"✅ Restauration effectuée avec succès : {restored} fichier(s) restaurés et sauvegarde supprimée.")
     return 0
 
 

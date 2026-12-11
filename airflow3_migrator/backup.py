@@ -29,6 +29,7 @@ class BackupManager:
         self,
         files_to_backup: List[str],
         created_dirs: Optional[List[str]] = None,
+        backup_type: str = "apply",
     ) -> Path:
         """
         Creates a timestamped snapshot of specified files (and optionally tracks
@@ -43,6 +44,7 @@ class BackupManager:
             "timestamp": timestamp,
             "created_at": time.asctime(),
             "workspace_root": str(self.workspace_root),
+            "backup_type": backup_type,
             "files": [],
             "created_dirs": [str(Path(d).resolve()) for d in (created_dirs or [])],
         }
@@ -99,10 +101,26 @@ class BackupManager:
             if not remaining:
                 shutil.rmtree(self.backup_root)
 
-    def restore_latest(self) -> Optional[int]:
+    def _cleanup_empty_dirs(self) -> None:
+        """Removes this project's backup directory if empty, and the root backup dir if empty."""
+        if self.backup_dir.exists():
+            remaining_proj = [p for p in self.backup_dir.iterdir() if p.name != ".DS_Store"]
+            if not remaining_proj:
+                shutil.rmtree(self.backup_dir)
+        if self.backup_root.exists():
+            remaining_root = [p for p in self.backup_root.iterdir() if p.name != ".DS_Store"]
+            if not remaining_root:
+                shutil.rmtree(self.backup_root)
+
+    @staticmethod
+    def _is_v2_snapshot(snapshot: Dict[str, any]) -> bool:
+        return snapshot.get("backup_type") == "v2" or bool(snapshot.get("created_dirs"))
+
+    def restore_latest(self, only_v2: bool = False) -> Optional[int]:
         """
-        Restores all pending backup snapshots in reverse chronological order
-        (newest to oldest) and removes the backup directory.
+        Restores pending backup snapshots in reverse chronological order (newest to oldest).
+        When only_v2 is True, restores and removes only v2 creation snapshots while keeping
+        classic 'apply' snapshots intact.
         Returns total number of restored files and removed created directories.
         """
         backups = self.list_backups()
@@ -110,8 +128,12 @@ class BackupManager:
             self._cleanup_backup_dirs()
             return None
 
+        target_snapshots = [s for s in backups if self._is_v2_snapshot(s)] if only_v2 else backups
+        if not target_snapshots:
+            return None
+
         restored_count = 0
-        for snapshot in backups:
+        for snapshot in target_snapshots:
             backup_path = Path(snapshot["backup_dir"])
 
             # Remove directories created during this operation (e.g. v2 copies)
@@ -129,5 +151,12 @@ class BackupManager:
                     shutil.copy2(src, orig)
                     restored_count += 1
 
-        self._cleanup_backup_dirs()
+            if backup_path.exists():
+                shutil.rmtree(backup_path)
+
+        if only_v2:
+            self._cleanup_empty_dirs()
+        else:
+            self._cleanup_backup_dirs()
+
         return restored_count

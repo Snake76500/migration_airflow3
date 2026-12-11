@@ -181,6 +181,6 @@ class MigrationEngine:
 
         return summary
 
-    def rollback(self) -> Optional[int]:
-        """Restores the latest backup taken before migration."""
-        return self.backup_mgr.restore_latest()
+    def rollback(self, only_v2: bool = False) -> Optional[int]:
+        """Restores backups taken before migration (or only v2 creation backups when only_v2=True)."""
+        return self.backup_mgr.restore_latest(only_v2=only_v2)
