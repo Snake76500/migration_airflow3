@@ -26,16 +26,17 @@ def create_parser() -> argparse.ArgumentParser:
     scan_parser.add_argument("--no-color", action="store_true", help="Désactiver les couleurs ANSI")
     scan_parser.add_argument(
         "--dual-compat",
+        dest="dual_compat",
         action="store_true",
-        default=True,
-        help="Mode bi-compatible Airflow 2 et Airflow 3 avec bloc 'if AIRFLOW_V_3_0_PLUS:' (activé par défaut)",
+        default=False,
+        help="Active le mode bi-compatible Airflow 2 et Airflow 3 avec bloc 'if AIRFLOW_V_3_0_PLUS:'",
     )
     scan_parser.add_argument(
         "--no-dual-compat",
         "--pure-v3",
-        dest="no_dual_compat",
-        action="store_true",
-        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur)",
+        dest="dual_compat",
+        action="store_false",
+        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur, comportement par défaut)",
     )
 
     # Command: report (generate report files)
@@ -54,16 +55,17 @@ def create_parser() -> argparse.ArgumentParser:
     )
     report_parser.add_argument(
         "--dual-compat",
+        dest="dual_compat",
         action="store_true",
-        default=True,
-        help="Mode bi-compatible Airflow 2 et Airflow 3 avec bloc 'if AIRFLOW_V_3_0_PLUS:' (activé par défaut)",
+        default=False,
+        help="Active le mode bi-compatible Airflow 2 et Airflow 3 avec bloc 'if AIRFLOW_V_3_0_PLUS:'",
     )
     report_parser.add_argument(
         "--no-dual-compat",
         "--pure-v3",
-        dest="no_dual_compat",
-        action="store_true",
-        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur)",
+        dest="dual_compat",
+        action="store_false",
+        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur, comportement par défaut)",
     )
 
     # Command: apply (apply fixes)
@@ -73,16 +75,17 @@ def create_parser() -> argparse.ArgumentParser:
     apply_parser.add_argument("--interactive", action="store_true", help="Demander confirmation avant d'appliquer")
     apply_parser.add_argument(
         "--dual-compat",
+        dest="dual_compat",
         action="store_true",
-        default=True,
-        help="Appliquer en mode bi-compatible Airflow 2 et Airflow 3 (activé par défaut)",
+        default=False,
+        help="Appliquer en mode bi-compatible Airflow 2 et Airflow 3",
     )
     apply_parser.add_argument(
         "--no-dual-compat",
         "--pure-v3",
-        dest="no_dual_compat",
-        action="store_true",
-        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur)",
+        dest="dual_compat",
+        action="store_false",
+        help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur, comportement par défaut)",
     )
 
     # Command: rollback (restore previous backup)
@@ -94,23 +97,24 @@ def create_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("path", nargs="?", default=".", help="Chemin du projet (défaut: .)")
     check_parser.add_argument(
         "--dual-compat",
+        dest="dual_compat",
         action="store_true",
-        default=True,
-        help="Vérifier en mode bi-compatible Airflow 2 et Airflow 3 (activé par défaut)",
+        default=False,
+        help="Vérifier en mode bi-compatible Airflow 2 et Airflow 3",
     )
     check_parser.add_argument(
         "--no-dual-compat",
         "--pure-v3",
-        dest="no_dual_compat",
-        action="store_true",
-        help="Vérifier en mode Airflow 3 pur",
+        dest="dual_compat",
+        action="store_false",
+        help="Vérifier en mode Airflow 3 pur (comportement par défaut)",
     )
 
     return parser
 
 
 def handle_scan(args: argparse.Namespace) -> int:
-    dual_compat = not getattr(args, "no_dual_compat", False)
+    dual_compat = getattr(args, "dual_compat", False)
     engine = MigrationEngine(args.path, dual_compat=dual_compat)
     summary = engine.analyze()
     reporter = MigrationReporter(summary)
@@ -119,7 +123,7 @@ def handle_scan(args: argparse.Namespace) -> int:
 
 
 def handle_report(args: argparse.Namespace) -> int:
-    dual_compat = not getattr(args, "no_dual_compat", False)
+    dual_compat = getattr(args, "dual_compat", False)
     engine = MigrationEngine(args.path, dual_compat=dual_compat)
     summary = engine.analyze()
     reporter = MigrationReporter(summary)
@@ -158,7 +162,7 @@ def handle_report(args: argparse.Namespace) -> int:
 
 
 def handle_apply(args: argparse.Namespace) -> int:
-    dual_compat = not getattr(args, "no_dual_compat", False)
+    dual_compat = getattr(args, "dual_compat", False)
     engine = MigrationEngine(args.path, dual_compat=dual_compat)
 
     # First analyze to show what will be changed
@@ -198,7 +202,7 @@ def handle_rollback(args: argparse.Namespace) -> int:
 
 
 def handle_check(args: argparse.Namespace) -> int:
-    dual_compat = not getattr(args, "no_dual_compat", False)
+    dual_compat = getattr(args, "dual_compat", False)
     engine = MigrationEngine(args.path, dual_compat=dual_compat)
 
     summary = engine.analyze()

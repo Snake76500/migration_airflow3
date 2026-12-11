@@ -117,6 +117,35 @@ class TestMigrationEngine(unittest.TestCase):
         self.assertFalse(backup_b.exists())
         self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
+    def test_cli_dual_compat_flag_controls_compat_blocks(self):
+        from airflow3_migrator.cli import create_parser, handle_apply
+
+        parser = create_parser()
+        for cmd in ("scan", "report", "apply", "check"):
+            self.assertFalse(parser.parse_args([cmd, self.project_path]).dual_compat)
+            self.assertTrue(parser.parse_args([cmd, self.project_path, "--dual-compat"]).dual_compat)
+            self.assertFalse(parser.parse_args([cmd, self.project_path, "--no-dual-compat"]).dual_compat)
+            self.assertFalse(parser.parse_args([cmd, self.project_path, "--pure-v3"]).dual_compat)
+
+        # Without --dual-compat: pure Airflow 3 migration (no AIRFLOW_V_3_0_PLUS compat blocks)
+        project_pure = Path(self.temp_dir) / "project_pure"
+        shutil.copytree(self.fixtures_dir, project_pure)
+        args_pure = parser.parse_args(["apply", str(project_pure), "--no-backup"])
+        handle_apply(args_pure)
+        pure_dag = (project_pure / "sample_dag_airflow2.py").read_text(encoding="utf-8")
+        self.assertNotIn("AIRFLOW_V_3_0_PLUS", pure_dag)
+        self.assertNotIn("if AIRFLOW_V_3_0_PLUS:", pure_dag)
+        self.assertIn("from airflow.providers.standard.operators.bash import BashOperator", pure_dag)
+
+        # With --dual-compat: generates AIRFLOW_V_3_0_PLUS compat blocks
+        project_dual = Path(self.temp_dir) / "project_dual"
+        shutil.copytree(self.fixtures_dir, project_dual)
+        args_dual = parser.parse_args(["apply", str(project_dual), "--no-backup", "--dual-compat"])
+        handle_apply(args_dual)
+        dual_dag = (project_dual / "sample_dag_airflow2.py").read_text(encoding="utf-8")
+        self.assertIn("AIRFLOW_V_3_0_PLUS", dual_dag)
+        self.assertIn("if AIRFLOW_V_3_0_PLUS:", dual_dag)
+
 
 if __name__ == "__main__":
     unittest.main()
