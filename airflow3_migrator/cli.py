@@ -9,6 +9,7 @@ from typing import Optional
 
 from .engine import MigrationEngine
 from .reporter import MigrationReporter
+from .v2_creator import create_v2_from_v1, V2CreationResult
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -87,6 +88,27 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Désactiver le mode bi-compatible (migration directe vers Airflow 3 pur, comportement par défaut)",
     )
+    apply_parser.add_argument(
+        "--create-v2",
+        action="store_true",
+        default=False,
+        help="Dupliquer les répertoires 'v1' du dossier 'dags' vers 'v2' (en renommant les fichiers v1 -> v2) puis migrer uniquement les nouveaux répertoires 'v2'",
+    )
+    apply_parser.add_argument(
+        "--force-v2",
+        action="store_true",
+        default=False,
+        help="Écraser un répertoire 'v2' existant lors de l'utilisation de --create-v2",
+    )
+
+    # Command: create-v2 (duplicate dags/**/v1 -> dags/**/v2 and rename files)
+    create_v2_parser = subparsers.add_parser(
+        "create-v2",
+        help="Dupliquer les répertoires 'v1' dans 'dags' vers 'v2' et renommer les fichiers (v1 -> v2)",
+    )
+    create_v2_parser.add_argument("path", nargs="?", default=".", help="Chemin du projet ou du répertoire dags (défaut: .)")
+    create_v2_parser.add_argument("--dry-run", action="store_true", help="Simuler sans créer ni renommer de fichiers")
+    create_v2_parser.add_argument("--force", action="store_true", help="Écraser les répertoires 'v2' existants")
 
     # Command: rollback (restore previous backup)
     rollback_parser = subparsers.add_parser("rollback", help="Restaurer la dernière sauvegarde de sécurité")
@@ -161,33 +183,81 @@ def handle_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_v2_result(result: V2CreationResult, dry_run: bool = False) -> None:
+    prefix = "[DRY-RUN] " if dry_run else ""
+    if not result.dags_dirs_scanned:
+        print(f"⚠️  {prefix}Aucun répertoire 'dags' trouvé.")
+        return
+
+    if not result.created_dirs and not result.skipped_dirs:
+        print(f"ℹ️  {prefix}Aucun répertoire 'v1' trouvé dans : {', '.join(str(d) for d in result.dags_dirs_scanned)}")
+        return
+
+    for src, dst in result.created_dirs:
+        print(f"📁 {prefix}Duplication : {src} ➔ {dst}")
+
+    for old_f, new_f in result.renamed_files:
+        print(f"   ✏️  {prefix}Renommage : {old_f.name} ➔ {new_f.name}")
+
+    for src, dst in result.skipped_dirs:
+        print(f"⏭️  {prefix}Ignoré (existe déjà, utilisez --force pour écraser) : {dst}")
+
+    print(
+        f"\n✅ {prefix}{len(result.created_dirs)} répertoire(s) v2 créé(s), "
+        f"{len(result.renamed_files)} fichier(s) renommé(s)."
+    )
+
+
+def handle_create_v2(args: argparse.Namespace) -> int:
+    result = create_v2_from_v1(args.path, dry_run=args.dry_run, force=args.force)
+    _print_v2_result(result, dry_run=args.dry_run)
+    return 0
+
+
 def handle_apply(args: argparse.Namespace) -> int:
     dual_compat = getattr(args, "dual_compat", False)
-    engine = MigrationEngine(args.path, dual_compat=dual_compat)
 
-    # First analyze to show what will be changed
-    summary = engine.analyze()
-    files_to_modify = [p for p in summary.plans if p.has_changes]
-
-    if not files_to_modify:
-        print("✓ Aucune modification automatique requise ou applicable.")
-        return 0
-
-    reporter = MigrationReporter(summary)
-    reporter.print_console_summary(show_diffs=True)
-
-    if args.interactive:
-        confirm = input(f"\n❓ Souhaitez-vous appliquer ces modifications à {len(files_to_modify)} fichier(s) ? [O/n] : ")
-        if confirm.strip().lower() not in ("o", "oui", "y", "yes", ""):
-            print("Modification annulée par l'utilisateur.")
+    if getattr(args, "create_v2", False):
+        v2_result = create_v2_from_v1(args.path, dry_run=False, force=getattr(args, "force_v2", False))
+        _print_v2_result(v2_result, dry_run=False)
+        target_paths = [str(dst) for _, dst in v2_result.created_dirs]
+        if not target_paths:
+            print("ℹ️  Aucun nouveau répertoire v2 à migrer.")
             return 0
+    else:
+        target_paths = [args.path]
 
-    apply_summary = engine.apply(create_backup=not args.no_backup)
-    print(f"\n✅ {apply_summary.files_modified} fichier(s) mis à jour avec succès pour Airflow 3 !")
-    if apply_summary.backup_path:
-        print(f"📦 Sauvegarde créée dans : {apply_summary.backup_path}")
-        print("   (Pour annuler à tout moment : python migrate.py rollback)")
-    print()
+    total_modified = 0
+    for target_path in target_paths:
+        engine = MigrationEngine(target_path, dual_compat=dual_compat)
+
+        # First analyze to show what will be changed
+        summary = engine.analyze()
+        files_to_modify = [p for p in summary.plans if p.has_changes]
+
+        if not files_to_modify:
+            print(f"✓ Aucune modification automatique requise ou applicable pour {target_path}.")
+            continue
+
+        reporter = MigrationReporter(summary)
+        reporter.print_console_summary(show_diffs=True)
+
+        if args.interactive:
+            confirm = input(
+                f"\n❓ Souhaitez-vous appliquer ces modifications à {len(files_to_modify)} fichier(s) ? [O/n] : "
+            )
+            if confirm.strip().lower() not in ("o", "oui", "y", "yes", ""):
+                print("Modification annulée par l'utilisateur.")
+                continue
+
+        apply_summary = engine.apply(create_backup=not args.no_backup)
+        total_modified += apply_summary.files_modified
+        print(f"\n✅ {apply_summary.files_modified} fichier(s) mis à jour avec succès pour Airflow 3 !")
+        if apply_summary.backup_path:
+            print(f"📦 Sauvegarde créée dans : {apply_summary.backup_path}")
+            print("   (Pour annuler à tout moment : python migrate.py rollback)")
+        print()
+
     return 0
 
 
@@ -232,6 +302,8 @@ def main(argv=None) -> int:
         return handle_report(args)
     elif args.command == "apply":
         return handle_apply(args)
+    elif args.command == "create-v2":
+        return handle_create_v2(args)
     elif args.command == "rollback":
         return handle_rollback(args)
     elif args.command == "check":

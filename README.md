@@ -103,8 +103,16 @@ python3 migrate.py apply /chemin/vers/votre/projet
 
 Options utiles :
 - `--dual-compat` : **Active le mode bi-compatible (Airflow 2 & 3)**. Génère des blocs `if AIRFLOW_V_3_0_PLUS:` pour les imports et adapte le code (`schedule`, `execution_date`/`logical_date`) pour s'exécuter sur les deux versions simultanément.
+- `--create-v2` : Scanne le répertoire `dags`, duplique chaque dossier `v1` en `v2` (avec toute son arborescence), renomme les fichiers contenant `v1` en `v2` dans le nouveau répertoire `v2`, puis applique la migration uniquement sur les répertoires `v2` (laissant `v1` intact). Utiliser `--force-v2` pour écraser un répertoire `v2` existant.
 - `--interactive` : Demande confirmation avant d'appliquer.
 - `--no-backup` : Désactive la sauvegarde automatique.
+
+Il est également possible de créer uniquement les répertoires `v2` sans migrer le code :
+```bash
+python3 migrate.py create-v2 /chemin/vers/votre/projet          # Duplication v1 -> v2
+python3 migrate.py create-v2 /chemin/vers/votre/projet --dry-run # Simulation sans écriture
+python3 migrate.py create-v2 /chemin/vers/votre/projet --force   # Écrase les v2 existants
+```
 
 ---
 
