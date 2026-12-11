@@ -1,5 +1,5 @@
 """
-Local Web GUI for Airflow 2 -> Airflow 3 Migrator.
+Simplified Local Web GUI for Airflow 2 -> Airflow 3 Migrator.
 Zero external dependencies (uses Python stdlib http.server + webbrowser).
 """
 
@@ -9,77 +9,81 @@ import json
 import platform
 import re
 import subprocess
-import sys
 import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
-from .backup import BackupManager
-from .v2_creator import _find_dags_dirs, find_v2_dirs
+from .v2_creator import _find_dags_dirs, find_v1_dirs, find_v2_dirs
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
-def build_cli_argv(payload: Dict[str, Any]) -> List[str]:
-    """Builds a safe CLI argv list from GUI form options."""
-    action = str(payload.get("action", "scan")).strip()
+def build_cli_steps(payload: Dict[str, Any]) -> List[List[str]]:
+    """Builds the ordered list of CLI argv commands to run for a GUI request."""
+    action = str(payload.get("action", "report")).strip()
     path = str(payload.get("path", ".") or ".").strip()
 
-    if action not in ("scan", "report", "create-v2", "apply", "rollback"):
-        raise ValueError(f"Action non reconnue : {action}")
-
-    argv: List[str] = [action, path]
-
-    if action == "scan":
-        argv.append("--no-color")
-        if payload.get("no_diff"):
-            argv.append("--no-diff")
-        if payload.get("dual_compat"):
-            argv.append("--dual-compat")
-
-    elif action == "report":
+    if action == "report":
         fmt = str(payload.get("report_format", "html"))
         if fmt not in ("html", "md", "json", "all"):
             fmt = "html"
-        argv.extend(["--format", fmt])
-        output_dir = str(payload.get("output_dir", ".") or ".").strip()
-        argv.extend(["--output-dir", output_dir])
+        output_dir = str(payload.get("output_dir", "./reports") or "./reports").strip()
+        argv = ["report", path, "--format", fmt, "--output-dir", output_dir]
         if payload.get("dual_compat"):
             argv.append("--dual-compat")
+        return [argv]
 
-    elif action == "create-v2":
-        if payload.get("dry_run"):
-            argv.append("--dry-run")
-        if payload.get("force_v2"):
-            argv.append("--force")
-        if not payload.get("create_backup", True):
-            argv.append("--no-backup")
+    if action == "apply":
+        dual_compat = bool(payload.get("dual_compat", False))
+        create_v2 = bool(payload.get("create_v2", False))
+        apply_v1 = bool(payload.get("apply_v1", False))
+        apply_v2 = bool(payload.get("apply_v2", False))
 
-    elif action == "apply":
-        if payload.get("dual_compat"):
-            argv.append("--dual-compat")
-        if not payload.get("create_backup", True):
-            argv.append("--no-backup")
-        if payload.get("create_v2"):
-            argv.append("--create-v2")
-            if payload.get("force_v2"):
-                argv.append("--force-v2")
-        elif payload.get("v2_only"):
-            argv.append("--v2-only")
+        if not create_v2 and not apply_v1 and not apply_v2:
+            raise ValueError("Sélectionnez au moins v1, v2 ou « Créer une version v2 ».")
 
-    elif action == "rollback":
-        if payload.get("v2_only"):
-            argv.append("--v2-only")
+        steps: List[List[str]] = []
 
-    return argv
+        # Case 1: create v2 and apply ONLY on v2 -> single `apply --create-v2`
+        if create_v2 and apply_v2 and not apply_v1:
+            argv = ["apply", path, "--create-v2"]
+            if dual_compat:
+                argv.append("--dual-compat")
+            steps.append(argv)
+            return steps
+
+        # Otherwise create v2 first if requested
+        if create_v2:
+            steps.append(["create-v2", path])
+
+        # Apply target: v1, v2, or both
+        if apply_v1 and apply_v2:
+            argv = ["apply", path]
+            if dual_compat:
+                argv.append("--dual-compat")
+            steps.append(argv)
+        elif apply_v1:
+            argv = ["apply", path, "--v1-only"]
+            if dual_compat:
+                argv.append("--dual-compat")
+            steps.append(argv)
+        elif apply_v2:
+            argv = ["apply", path, "--v2-only"]
+            if dual_compat:
+                argv.append("--dual-compat")
+            steps.append(argv)
+
+        return steps
+
+    raise ValueError(f"Action non reconnue : {action}")
 
 
 def inspect_project_status(path_str: str) -> Dict[str, Any]:
-    """Returns live metadata about the selected path (exists, dags/v1/v2, backups)."""
+    """Returns basic metadata about the selected path."""
     p = Path(path_str or ".").expanduser()
     try:
         resolved = p.resolve()
@@ -89,36 +93,37 @@ def inspect_project_status(path_str: str) -> Dict[str, Any]:
     exists = resolved.exists()
     is_dir = resolved.is_dir()
     dags_dirs = _find_dags_dirs(resolved) if is_dir else []
+    v1_dirs = find_v1_dirs(str(resolved)) if is_dir else []
     v2_dirs = find_v2_dirs(str(resolved)) if is_dir else []
-
-    backups = BackupManager(str(resolved)).list_backups() if exists else []
-    v2_backups = [b for b in backups if BackupManager._is_v2_snapshot(b)]
-    apply_backups = [b for b in backups if not BackupManager._is_v2_snapshot(b)]
 
     return {
         "resolved_path": str(resolved),
         "exists": exists,
-        "is_dir": is_dir,
         "dags_count": len(dags_dirs),
+        "v1_count": len(v1_dirs),
         "v2_count": len(v2_dirs),
-        "total_backups": len(backups),
-        "apply_backups": len(apply_backups),
-        "v2_backups": len(v2_backups),
     }
 
 
 def execute_action(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Executes the requested CLI action in-process and captures stdout/stderr."""
+    """Executes the requested GUI action(s) in-process and captures stdout/stderr."""
     from .cli import main as cli_main
 
-    argv = build_cli_argv(payload)
+    steps = build_cli_steps(payload)
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     started = time.perf_counter()
+    exit_code = 0
+    commands: List[str] = []
 
     try:
-        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            exit_code = cli_main(argv)
+        for argv in steps:
+            commands.append("python3 migrate.py " + " ".join(argv))
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                rc = cli_main(argv)
+            if rc != 0:
+                exit_code = rc
+                break
     except SystemExit as exc:
         exit_code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:
@@ -135,15 +140,15 @@ def execute_action(payload: Dict[str, Any]) -> Dict[str, Any]:
     if payload.get("action") == "report" and exit_code == 0:
         fmt = str(payload.get("report_format", "html"))
         if fmt in ("html", "all"):
-            out_dir = Path(str(payload.get("output_dir", ".") or ".")).expanduser().resolve()
+            out_dir = Path(str(payload.get("output_dir", "./reports") or "./reports")).expanduser().resolve()
             candidate = out_dir / "migration_report.html"
             if candidate.is_file():
                 html_report_path = str(candidate)
 
     return {
         "exit_code": exit_code,
-        "argv": argv,
-        "command": "python3 migrate.py " + " ".join(argv),
+        "steps": steps,
+        "command": " && ".join(commands),
         "output": clean_output,
         "elapsed_ms": elapsed_ms,
         "html_report_path": html_report_path,
@@ -181,7 +186,7 @@ def _render_html(initial_path: str) -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Airflow 2 ➔ 3 Migrator — Interface</title>
+  <title>Airflow 2 ➔ 3 Migrator</title>
   <style>
     :root {{
       color-scheme: light dark;
@@ -193,9 +198,9 @@ def _render_html(initial_path: str) -> str:
       --muted: #5a677d;
       --primary: #2563eb;
       --primary-hover: #1d4ed8;
-      --danger: #dc2626;
       --success: #15803d;
       --warn: #b45309;
+      --danger: #dc2626;
       --code-bg: #0f172a;
       --code-text: #e2e8f0;
       --radius: 12px;
@@ -223,26 +228,13 @@ def _render_html(initial_path: str) -> str:
       line-height: 1.5;
     }}
     .container {{
-      max-width: 1100px;
+      max-width: 920px;
       margin: 0 auto;
       padding: 24px 20px 48px;
     }}
-    header {{
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 20px;
-    }}
-    header h1 {{
-      margin: 0;
-      font-size: 1.55rem;
-    }}
-    header p {{
-      margin: 4px 0 0;
-      color: var(--muted);
-      font-size: 0.95rem;
+    h1 {{
+      margin: 0 0 18px;
+      font-size: 1.5rem;
     }}
     .card {{
       background: var(--surface);
@@ -252,25 +244,42 @@ def _render_html(initial_path: str) -> str:
       margin-bottom: 16px;
     }}
     .card h2 {{
-      margin: 0 0 12px;
+      margin: 0 0 14px;
       font-size: 1.05rem;
     }}
-    .path-row {{
+    .grid-2 {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+      margin-bottom: 16px;
+    }}
+    .grid-2 .card {{
+      margin-bottom: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }}
+    .row {{
       display: flex;
       gap: 10px;
       flex-wrap: wrap;
+      align-items: center;
     }}
     input[type="text"], select {{
       flex: 1;
-      min-width: 240px;
-      padding: 10px 12px;
+      min-width: 180px;
+      padding: 9px 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--surface-alt);
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.94rem;
     }}
-    button {{
+    button, a.btn-link {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
       padding: 10px 16px;
       border-radius: 8px;
       border: 1px solid var(--border);
@@ -279,29 +288,64 @@ def _render_html(initial_path: str) -> str:
       font-weight: 600;
       cursor: pointer;
       font-size: 0.92rem;
+      text-decoration: none;
     }}
-    button:hover {{ filter: brightness(0.96); }}
-    button.primary {{
+    button.primary, a.btn-link.primary {{
       background: var(--primary);
       border-color: var(--primary);
       color: #fff;
     }}
-    button.primary:hover {{ background: var(--primary-hover); }}
-    button.danger {{
-      background: var(--danger);
-      border-color: var(--danger);
-      color: #fff;
+    button.primary:hover, a.btn-link.primary:hover {{ background: var(--primary-hover); }}
+    button:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+    a.btn-link[hidden] {{ display: none; }}
+    .field {{
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 12px;
+      font-size: 0.9rem;
     }}
-    button:disabled {{ opacity: 0.6; cursor: wait; }}
+    .check-item {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 10px 0;
+      cursor: pointer;
+      font-size: 0.94rem;
+    }}
+    .check-item input[type="checkbox"] {{
+      width: 17px;
+      height: 17px;
+    }}
+    .target-box {{
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+    }}
+    .target-box .label {{
+      font-weight: 600;
+      font-size: 0.9rem;
+      margin-bottom: 6px;
+    }}
+    .target-checks {{
+      display: flex;
+      gap: 24px;
+      flex-wrap: wrap;
+    }}
+    .target-checks .check-item {{
+      margin: 4px 0;
+    }}
     .status-bar {{
       display: flex;
-      flex-wrap: wrap;
       gap: 8px;
-      margin-top: 12px;
-      font-size: 0.85rem;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      font-size: 0.84rem;
     }}
     .pill {{
-      padding: 4px 10px;
+      padding: 3px 10px;
       border-radius: 999px;
       background: var(--surface-alt);
       border: 1px solid var(--border);
@@ -310,337 +354,132 @@ def _render_html(initial_path: str) -> str:
     .pill.ok {{ color: var(--success); border-color: var(--success); }}
     .pill.warn {{ color: var(--warn); border-color: var(--warn); }}
     .pill.err {{ color: var(--danger); border-color: var(--danger); }}
-    .action-select {{
-      width: 100%;
-      padding: 11px 14px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      font-size: 0.96rem;
-      font-weight: 600;
-    }}
-    a.btn-link {{
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 12px;
-      border-radius: 8px;
-      background: var(--primary);
-      color: #fff;
-      text-decoration: none;
-      font-size: 0.86rem;
-      font-weight: 600;
-    }}
-    a.btn-link:hover {{ background: var(--primary-hover); }}
-    a.btn-link[hidden] {{ display: none; }}
-    .output-actions {{
+    .card-footer {{
+      margin-top: 16px;
       display: flex;
-      align-items: center;
       gap: 10px;
       flex-wrap: wrap;
-    }}
-    .options-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
-      gap: 12px;
-    }}
-    .opt-group {{
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 14px;
-      background: var(--surface-alt);
-    }}
-    .opt-group legend {{
-      font-weight: 700;
-      font-size: 0.88rem;
-      padding: 0 6px;
-      color: var(--muted);
-    }}
-    .check-item {{
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-      margin: 8px 0;
-      cursor: pointer;
-      font-size: 0.9rem;
-    }}
-    .check-item.disabled {{
-      opacity: 0.45;
-      cursor: not-allowed;
-    }}
-    .check-item input[type="checkbox"] {{
-      margin-top: 3px;
-      width: 16px;
-      height: 16px;
-    }}
-    .field-row {{
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      margin: 8px 0;
-      font-size: 0.88rem;
-    }}
-    .cmd-box {{
-      display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: var(--code-bg);
-      color: var(--code-text);
-      padding: 12px 14px;
-      border-radius: 8px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.88rem;
-      overflow-x: auto;
-    }}
-    .run-row {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 12px;
-      margin-top: 14px;
-    }}
-    pre.console {{
-      margin: 0;
-      padding: 16px;
-      border-radius: 8px;
-      background: var(--code-bg);
-      color: var(--code-text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.84rem;
-      min-height: 200px;
-      max-height: 520px;
-      overflow: auto;
-      white-space: pre-wrap;
-      word-break: break-word;
     }}
     .output-header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 10px;
       gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }}
+    pre.console {{
+      margin: 0;
+      padding: 14px;
+      border-radius: 8px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.84rem;
+      min-height: 180px;
+      max-height: 460px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
     }}
   </style>
 </head>
 <body>
   <div class="container">
-    <header>
-      <div>
-        <h1>🚀 Airflow 2 ➔ Airflow 3 Migrator</h1>
-        <p>Sélectionnez votre projet, combinez les options souhaitées et lancez vos actions en un clic.</p>
+    <h1>🚀 Airflow 2 ➔ Airflow 3 Migrator</h1>
+
+    <section class="card">
+      <h2>Projet cible</h2>
+      <div class="row">
+        <input type="text" id="project-path" placeholder="/chemin/vers/votre/projet" />
+        <button type="button" id="browse-btn">📂 Parcourir…</button>
       </div>
-    </header>
+      <div class="status-bar" id="status-bar"></div>
+    </section>
 
-    <form id="migrator-form">
+    <div class="grid-2">
       <section class="card">
-        <h2>1. Projet cible</h2>
-        <div class="path-row">
-          <input type="text" id="project-path" name="path" placeholder="/chemin/vers/votre/projet" required />
-          <button type="button" id="browse-btn">📂 Parcourir…</button>
-          <button type="button" id="refresh-status-btn">↻ Actualiser</button>
-        </div>
-        <div class="status-bar" id="status-bar"></div>
-      </section>
-
-      <section class="card">
-        <h2>2. Action à exécuter</h2>
-        <select id="action-select" name="action" class="action-select" aria-label="Action à exécuter">
-          <option value="scan">🔍 Scan — Analyser le projet sans modifier les fichiers (Dry-run)</option>
-          <option value="report">📄 Report — Générer les rapports (HTML / Markdown / JSON)</option>
-          <option value="create-v2">📁 Create V2 — Dupliquer dags/**/v1 ➔ v2 et renommer les fichiers</option>
-          <option value="apply">⚡ Apply — Appliquer les modifications de migration</option>
-          <option value="rollback">↩️ Rollback — Restaurer les sauvegardes</option>
-        </select>
-      </section>
-
-      <section class="card">
-        <h2>3. Options &amp; combinaisons</h2>
-        <div class="options-grid">
-          <fieldset class="opt-group">
-            <legend>Compatibilité &amp; Sauvegarde</legend>
-            <label class="check-item" data-actions="scan report apply">
-              <input type="checkbox" id="opt-dual-compat" />
-              <span><strong>Mode rétrocompatible (--dual-compat)</strong><br/><small>Génère les blocs <code>if AIRFLOW_V_3_0_PLUS:</code></small></span>
-            </label>
-            <label class="check-item" data-actions="apply create-v2">
-              <input type="checkbox" id="opt-backup" checked />
-              <span><strong>Créer une sauvegarde (rollback)</strong><br/><small>Stockée dans <code>~/.airflow_migration_backups</code></small></span>
-            </label>
-          </fieldset>
-
-          <fieldset class="opt-group">
-            <legend>Gestion des versions v1 / v2</legend>
-            <label class="check-item" data-actions="apply">
-              <input type="checkbox" id="opt-create-v2" />
-              <span><strong>Créer v2 avant migration (--create-v2)</strong><br/><small>Duplique v1 ➔ v2 puis migre uniquement v2</small></span>
-            </label>
-            <label class="check-item" data-actions="apply rollback">
-              <input type="checkbox" id="opt-v2-only" />
-              <span><strong>Cibler uniquement v2 (--v2-only)</strong><br/><small>Apply sans toucher v1 / Rollback v2 seul</small></span>
-            </label>
-            <label class="check-item" data-actions="create-v2 apply">
-              <input type="checkbox" id="opt-force-v2" />
-              <span><strong>Écraser v2 existant (--force / --force-v2)</strong><br/><small>Remplace un répertoire v2 déjà présent</small></span>
-            </label>
-            <label class="check-item" data-actions="create-v2">
-              <input type="checkbox" id="opt-dry-run" />
-              <span><strong>Simulation (--dry-run)</strong><br/><small>Prévisualise sans créer ni renommer</small></span>
-            </label>
-          </fieldset>
-
-          <fieldset class="opt-group">
-            <legend>Affichage &amp; Rapports</legend>
-            <label class="check-item" data-actions="scan">
-              <input type="checkbox" id="opt-no-diff" />
-              <span><strong>Masquer les diffs (--no-diff)</strong><br/><small>Liste uniquement les anomalies</small></span>
-            </label>
-            <div class="field-row" data-actions="report">
-              <label for="opt-report-format"><strong>Format du rapport</strong></label>
-              <select id="opt-report-format">
-                <option value="html">HTML interactif</option>
-                <option value="md">Markdown</option>
-                <option value="json">JSON</option>
-                <option value="all">Tous (HTML + MD + JSON)</option>
-              </select>
-            </div>
-            <div class="field-row" data-actions="report">
-              <label for="opt-output-dir"><strong>Répertoire de sortie</strong></label>
-              <input type="text" id="opt-output-dir" value="./reports" />
-            </div>
-          </fieldset>
-        </div>
-
-        <div style="margin-top: 16px;">
-          <div class="cmd-box">
-            <code id="cmd-preview">python3 migrate.py scan .</code>
-            <button type="button" id="copy-cmd-btn">📋 Copier</button>
+        <div>
+          <h2>📄 Générer les rapports</h2>
+          <div class="field">
+            <label for="report-format">Format</label>
+            <select id="report-format">
+              <option value="html">HTML</option>
+              <option value="md">Markdown</option>
+              <option value="json">JSON</option>
+              <option value="all">Tous (HTML + MD + JSON)</option>
+            </select>
           </div>
-          <div class="run-row">
-            <span id="run-hint" style="color: var(--muted); font-size: 0.88rem;"></span>
-            <button type="submit" class="primary" id="run-btn">▶ Lancer l'action</button>
+          <div class="field">
+            <label for="output-dir">Répertoire de sortie</label>
+            <input type="text" id="output-dir" value="./reports" />
           </div>
         </div>
+        <div class="card-footer">
+          <button type="button" class="primary" id="btn-report">📄 Générer le rapport</button>
+          <a id="open-report-link" class="btn-link" href="#" target="_blank" rel="noopener noreferrer" hidden>🌐 Ouvrir le rapport HTML</a>
+        </div>
       </section>
-    </form>
+
+      <section class="card">
+        <div>
+          <h2>⚡ Appliquer la migration (Apply)</h2>
+          <label class="check-item">
+            <input type="checkbox" id="opt-dual-compat" />
+            <span>Appliquer la rétrocompatibilité</span>
+          </label>
+          <label class="check-item">
+            <input type="checkbox" id="opt-create-v2" />
+            <span>Créer une version v2</span>
+          </label>
+          <div class="target-box">
+            <div class="label">Appliquer les modifications sur :</div>
+            <div class="target-checks">
+              <label class="check-item">
+                <input type="checkbox" id="opt-apply-v1" checked />
+                <span><strong>v1</strong></span>
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="opt-apply-v2" />
+                <span><strong>v2</strong></span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="card-footer">
+          <button type="button" class="primary" id="btn-apply">⚡ Lancer l'apply</button>
+        </div>
+      </section>
+    </div>
 
     <section class="card">
       <div class="output-header">
-        <h2 style="margin: 0;">4. Sortie d'exécution</h2>
-        <div class="output-actions">
-          <a id="open-report-link" class="btn-link" href="#" target="_blank" rel="noopener noreferrer" hidden>🌐 Ouvrir le rapport HTML</a>
-          <span id="exec-badge" class="pill">En attente</span>
-        </div>
+        <h2 style="margin: 0;">Sortie d'exécution</h2>
+        <span id="exec-badge" class="pill">En attente</span>
       </div>
-      <pre class="console" id="console-output" aria-live="polite">Prêt. Choisissez une action et cliquez sur « Lancer l'action ».</pre>
+      <pre class="console" id="console-output" aria-live="polite">Prêt.</pre>
     </section>
   </div>
 
   <script>
-    const initialPath = {escaped_initial};
     const pathInput = document.getElementById("project-path");
-    const actionSelect = document.getElementById("action-select");
     const statusBar = document.getElementById("status-bar");
-    const cmdPreview = document.getElementById("cmd-preview");
     const consoleOutput = document.getElementById("console-output");
     const execBadge = document.getElementById("exec-badge");
     const openReportLink = document.getElementById("open-report-link");
-    const runBtn = document.getElementById("run-btn");
-    const runHint = document.getElementById("run-hint");
+    const btnReport = document.getElementById("btn-report");
+    const btnApply = document.getElementById("btn-apply");
 
-    pathInput.value = initialPath;
+    const optDualCompat = document.getElementById("opt-dual-compat");
+    const optCreateV2 = document.getElementById("opt-create-v2");
+    const optApplyV1 = document.getElementById("opt-apply-v1");
+    const optApplyV2 = document.getElementById("opt-apply-v2");
 
-    function getSelectedAction() {{
-      return actionSelect.value || "scan";
-    }}
+    pathInput.value = {escaped_initial};
 
-    function collectPayload() {{
-      return {{
-        action: getSelectedAction(),
-        path: pathInput.value.trim() || ".",
-        dual_compat: document.getElementById("opt-dual-compat").checked,
-        create_backup: document.getElementById("opt-backup").checked,
-        create_v2: document.getElementById("opt-create-v2").checked,
-        v2_only: document.getElementById("opt-v2-only").checked,
-        force_v2: document.getElementById("opt-force-v2").checked,
-        dry_run: document.getElementById("opt-dry-run").checked,
-        no_diff: document.getElementById("opt-no-diff").checked,
-        report_format: document.getElementById("opt-report-format").value,
-        output_dir: document.getElementById("opt-output-dir").value.trim() || ".",
-      }};
-    }}
-
-    function buildCommandText(p) {{
-      const parts = ["python3", "migrate.py", p.action, p.path];
-      if (p.action === "scan") {{
-        if (p.no_diff) parts.push("--no-diff");
-        if (p.dual_compat) parts.push("--dual-compat");
-      }} else if (p.action === "report") {{
-        parts.push("--format", p.report_format, "--output-dir", p.output_dir);
-        if (p.dual_compat) parts.push("--dual-compat");
-      }} else if (p.action === "create-v2") {{
-        if (p.dry_run) parts.push("--dry-run");
-        if (p.force_v2) parts.push("--force");
-        if (!p.create_backup) parts.push("--no-backup");
-      }} else if (p.action === "apply") {{
-        if (p.dual_compat) parts.push("--dual-compat");
-        if (!p.create_backup) parts.push("--no-backup");
-        if (p.create_v2) {{
-          parts.push("--create-v2");
-          if (p.force_v2) parts.push("--force-v2");
-        }} else if (p.v2_only) {{
-          parts.push("--v2-only");
-        }}
-      }} else if (p.action === "rollback") {{
-        if (p.v2_only) parts.push("--v2-only");
-      }}
-      return parts.join(" ");
-    }}
-
-    function updateUiState() {{
-      const action = getSelectedAction();
-      const createV2Cb = document.getElementById("opt-create-v2");
-      const v2OnlyCb = document.getElementById("opt-v2-only");
-
-      // Prevent mutually exclusive --create-v2 and --v2-only on apply
-      if (action === "apply" && createV2Cb.checked && v2OnlyCb.checked) {{
-        v2OnlyCb.checked = false;
-      }}
-
-      document.querySelectorAll("[data-actions]").forEach((el) => {{
-        const allowed = el.getAttribute("data-actions").split(" ");
-        let enabled = allowed.includes(action);
-        if (el.contains(document.getElementById("opt-force-v2")) && action === "apply" && !createV2Cb.checked) {{
-          enabled = false;
-        }}
-        el.classList.toggle("disabled", !enabled);
-        el.querySelectorAll("input, select").forEach((inp) => {{
-          inp.disabled = !enabled;
-        }});
-      }});
-
-      const payload = collectPayload();
-      cmdPreview.textContent = buildCommandText(payload);
-
-      if (action === "rollback") {{
-        runBtn.className = "danger";
-        runBtn.textContent = "↩️ Lancer le rollback";
-        runHint.textContent = payload.v2_only
-          ? "Annulera uniquement les répertoires v2 créés."
-          : "Restaurera toutes les sauvegardes en attente pour ce projet.";
-      }} else if (action === "apply") {{
-        runBtn.className = "primary";
-        runBtn.textContent = "⚡ Appliquer la migration";
-        runHint.textContent = payload.create_backup
-          ? "Une sauvegarde de sécurité sera créée dans ~/.airflow_migration_backups."
-          : "Attention : sauvegarde désactivée (--no-backup).";
-      }} else {{
-        runBtn.className = "primary";
-        runBtn.textContent = "▶ Lancer l'action";
-        runHint.textContent = "";
-      }}
+    function updateApplyButton() {{
+      btnApply.disabled = !(optCreateV2.checked || optApplyV1.checked || optApplyV2.checked);
     }}
 
     function renderStatus(st) {{
@@ -656,16 +495,8 @@ def _render_html(initial_path: str) -> str:
         return;
       }}
       addPill("✓ Chemin valide", "ok");
-      addPill(`dags: ${{st.dags_count}}`);
-      addPill(`v2 existants: ${{st.v2_count}}`);
-      if (st.total_backups > 0) {{
-        addPill(
-          `📦 Sauvegardes: ${{st.total_backups}} (apply: ${{st.apply_backups}}, v2: ${{st.v2_backups}})`,
-          "warn"
-        );
-      }} else {{
-        addPill("Aucune sauvegarde en attente");
-      }}
+      addPill(`v1 : ${{st.v1_count}}`);
+      addPill(`v2 : ${{st.v2_count}}`);
     }}
 
     async function refreshStatus() {{
@@ -676,45 +507,12 @@ def _render_html(initial_path: str) -> str:
       }} catch (_) {{}}
     }}
 
-    document.getElementById("migrator-form").addEventListener("change", (e) => {{
-      if (e.target.id === "opt-v2-only" && e.target.checked) {{
-        document.getElementById("opt-create-v2").checked = false;
-      }}
-      updateUiState();
-    }});
-    pathInput.addEventListener("input", updateUiState);
-    pathInput.addEventListener("change", refreshStatus);
-    document.getElementById("refresh-status-btn").addEventListener("click", refreshStatus);
-
-    document.getElementById("browse-btn").addEventListener("click", async () => {{
-      try {{
-        const res = await fetch("/api/browse", {{ method: "POST" }});
-        const data = await res.json();
-        if (data.path) {{
-          pathInput.value = data.path;
-          updateUiState();
-          refreshStatus();
-        }}
-      }} catch (_) {{}}
-    }});
-
-    document.getElementById("copy-cmd-btn").addEventListener("click", async () => {{
-      try {{
-        await navigator.clipboard.writeText(cmdPreview.textContent);
-        const btn = document.getElementById("copy-cmd-btn");
-        btn.textContent = "✓ Copié";
-        setTimeout(() => (btn.textContent = "📋 Copier"), 1500);
-      }} catch (_) {{}}
-    }});
-
-    document.getElementById("migrator-form").addEventListener("submit", async (e) => {{
-      e.preventDefault();
-      const payload = collectPayload();
-      runBtn.disabled = true;
-      openReportLink.hidden = true;
+    async function runPayload(payload) {{
+      btnReport.disabled = true;
+      btnApply.disabled = true;
       execBadge.className = "pill warn";
       execBadge.textContent = "Exécution en cours…";
-      consoleOutput.textContent = `$ ${{buildCommandText(payload)}}\n\nExécution en cours…`;
+      consoleOutput.textContent = "Exécution en cours…";
 
       try {{
         const res = await fetch("/api/run", {{
@@ -727,23 +525,57 @@ def _render_html(initial_path: str) -> str:
         if (data.html_report_path) {{
           openReportLink.href = `/api/report?path=${{encodeURIComponent(data.html_report_path)}}`;
           openReportLink.hidden = false;
-        }} else {{
-          openReportLink.hidden = true;
         }}
         const ok = data.exit_code === 0;
         execBadge.className = ok ? "pill ok" : "pill err";
-        execBadge.textContent = `${{ok ? "Succès" : "Code retour " + data.exit_code}} (${{data.elapsed_ms}} ms)`;
-        consoleOutput.textContent = `$ ${{data.command}}\n\n${{data.output || "(Aucune sortie)"}}`;
+        execBadge.textContent = `${{ok ? "Succès" : "Erreur (code " + data.exit_code + ")"}} (${{data.elapsed_ms}} ms)`;
+        consoleOutput.textContent = `$ ${{data.command || ""}}\n\n${{data.output || "(Aucune sortie)"}}`;
       }} catch (err) {{
         execBadge.className = "pill err";
-        execBadge.textContent = "Erreur réseau";
+        execBadge.textContent = "Erreur";
         consoleOutput.textContent = String(err);
       }} finally {{
-        runBtn.disabled = false;
+        btnReport.disabled = false;
+        updateApplyButton();
       }}
+    }}
+
+    btnReport.addEventListener("click", () => {{
+      runPayload({{
+        action: "report",
+        path: pathInput.value.trim() || ".",
+        report_format: document.getElementById("report-format").value,
+        output_dir: document.getElementById("output-dir").value.trim() || "./reports",
+        dual_compat: optDualCompat.checked,
+      }});
     }});
 
-    updateUiState();
+    btnApply.addEventListener("click", () => {{
+      runPayload({{
+        action: "apply",
+        path: pathInput.value.trim() || ".",
+        dual_compat: optDualCompat.checked,
+        create_v2: optCreateV2.checked,
+        apply_v1: optApplyV1.checked,
+        apply_v2: optApplyV2.checked,
+      }});
+    }});
+
+    [optCreateV2, optApplyV1, optApplyV2].forEach((cb) => cb.addEventListener("change", updateApplyButton));
+    pathInput.addEventListener("change", refreshStatus);
+
+    document.getElementById("browse-btn").addEventListener("click", async () => {{
+      try {{
+        const res = await fetch("/api/browse", {{ method: "POST" }});
+        const data = await res.json();
+        if (data.path) {{
+          pathInput.value = data.path;
+          refreshStatus();
+        }}
+      }} catch (_) {{}}
+    }});
+
+    updateApplyButton();
     refreshStatus();
   </script>
 </body>
@@ -756,7 +588,6 @@ def _make_handler(initial_path: str):
 
     class MigratorGUIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
-            # Silence default HTTP access logs in terminal
             return
 
         def _send_json(self, data: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
@@ -810,7 +641,10 @@ def _make_handler(initial_path: str):
                     result = execute_action(payload)
                     self._send_json(result)
                 except Exception as exc:
-                    self._send_json({"exit_code": 1, "output": f"Erreur : {exc}", "elapsed_ms": 0}, HTTPStatus.BAD_REQUEST)
+                    self._send_json(
+                        {"exit_code": 1, "output": f"Erreur : {exc}", "elapsed_ms": 0},
+                        HTTPStatus.BAD_REQUEST,
+                    )
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)

@@ -43,6 +43,24 @@ def _find_dags_dirs(root_path: Path) -> List[Path]:
     return found
 
 
+def find_v1_dirs(root_path: str) -> List[Path]:
+    """Locate all 'v1' directories inside 'dags' directories under root_path."""
+    resolved_root = Path(root_path).resolve()
+    dags_dirs = _find_dags_dirs(resolved_root)
+    v1_dirs: List[Path] = []
+
+    for dags_dir in dags_dirs:
+        for current_root, dirs, _ in os.walk(dags_dir):
+            dirs[:] = [d for d in sorted(dirs) if d not in IGNORE_DIRS and not d.startswith(".")]
+            if "v1" in dirs:
+                v1_dirs.append(Path(current_root) / "v1")
+                dirs.remove("v1")
+            if "v2" in dirs:
+                dirs.remove("v2")
+
+    return v1_dirs
+
+
 def find_v2_dirs(root_path: str) -> List[Path]:
     """Locate all 'v2' directories inside 'dags' directories under root_path."""
     resolved_root = Path(root_path).resolve()

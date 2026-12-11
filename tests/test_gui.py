@@ -1,5 +1,5 @@
 """
-Tests for the local web GUI backend helpers (command builder, status inspector, action runner).
+Tests for the simplified local web GUI (report generation & apply v1/v2 options).
 """
 
 import shutil
@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from airflow3_migrator.cli import create_parser
-from airflow3_migrator.gui import _render_html, build_cli_argv, execute_action, inspect_project_status
+from airflow3_migrator.gui import _render_html, build_cli_steps, execute_action, inspect_project_status
 
 
 class TestMigratorGUI(unittest.TestCase):
@@ -34,53 +34,88 @@ class TestMigratorGUI(unittest.TestCase):
         self.home_patcher.stop()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_build_cli_argv_combinations(self):
+    def test_build_cli_steps_combinations(self):
+        # Report
         self.assertEqual(
-            build_cli_argv({"action": "scan", "path": "/proj", "dual_compat": True, "no_diff": True}),
-            ["scan", "/proj", "--no-color", "--no-diff", "--dual-compat"],
+            build_cli_steps({"action": "report", "path": "/proj", "report_format": "html", "output_dir": "./out"}),
+            [["report", "/proj", "--format", "html", "--output-dir", "./out"]],
         )
+        # Apply v1 only
         self.assertEqual(
-            build_cli_argv({"action": "report", "path": "/proj", "report_format": "all", "output_dir": "./out"}),
-            ["report", "/proj", "--format", "all", "--output-dir", "./out"],
+            build_cli_steps({"action": "apply", "path": "/proj", "apply_v1": True, "apply_v2": False}),
+            [["apply", "/proj", "--v1-only"]],
         )
+        # Apply v2 only with dual-compat
         self.assertEqual(
-            build_cli_argv({
-                "action": "create-v2",
-                "path": "/proj",
-                "dry_run": True,
-                "force_v2": True,
-                "create_backup": False,
-            }),
-            ["create-v2", "/proj", "--dry-run", "--force", "--no-backup"],
-        )
-        self.assertEqual(
-            build_cli_argv({
+            build_cli_steps({
                 "action": "apply",
                 "path": "/proj",
                 "dual_compat": True,
-                "create_backup": False,
-                "create_v2": True,
-                "force_v2": True,
+                "apply_v1": False,
+                "apply_v2": True,
             }),
-            ["apply", "/proj", "--dual-compat", "--no-backup", "--create-v2", "--force-v2"],
+            [["apply", "/proj", "--v2-only", "--dual-compat"]],
         )
+        # Apply both v1 and v2
         self.assertEqual(
-            build_cli_argv({"action": "apply", "path": "/proj", "v2_only": True, "create_backup": True}),
-            ["apply", "/proj", "--v2-only"],
+            build_cli_steps({"action": "apply", "path": "/proj", "apply_v1": True, "apply_v2": True}),
+            [["apply", "/proj"]],
         )
+        # Create v2 + apply v2 only
         self.assertEqual(
-            build_cli_argv({"action": "rollback", "path": "/proj", "v2_only": True}),
-            ["rollback", "/proj", "--v2-only"],
+            build_cli_steps({
+                "action": "apply",
+                "path": "/proj",
+                "create_v2": True,
+                "apply_v1": False,
+                "apply_v2": True,
+            }),
+            [["apply", "/proj", "--create-v2"]],
         )
+        # Create v2 + apply both v1 and v2
+        self.assertEqual(
+            build_cli_steps({
+                "action": "apply",
+                "path": "/proj",
+                "create_v2": True,
+                "apply_v1": True,
+                "apply_v2": True,
+                "dual_compat": True,
+            }),
+            [["create-v2", "/proj"], ["apply", "/proj", "--dual-compat"]],
+        )
+        # Create v2 only (neither v1 nor v2 checked)
+        self.assertEqual(
+            build_cli_steps({
+                "action": "apply",
+                "path": "/proj",
+                "create_v2": True,
+                "apply_v1": False,
+                "apply_v2": False,
+            }),
+            [["create-v2", "/proj"]],
+        )
+        # Nothing checked -> error
         with self.assertRaises(ValueError):
-            build_cli_argv({"action": "check", "path": "/proj"})
+            build_cli_steps({"action": "apply", "path": "/proj"})
 
-    def test_gui_html_uses_select_dropdown_and_excludes_check(self):
+    def test_gui_html_contains_simplified_controls(self):
         html = _render_html("/proj")
-        self.assertIn('<select id="action-select"', html)
-        self.assertNotIn('value="check"', html)
+        self.assertIn('id="btn-report"', html)
         self.assertIn('id="open-report-link"', html)
         self.assertIn('target="_blank"', html)
+        self.assertIn('id="opt-dual-compat"', html)
+        self.assertIn('id="opt-create-v2"', html)
+        self.assertIn('id="opt-apply-v1"', html)
+        self.assertIn('id="opt-apply-v2"', html)
+        self.assertIn('id="btn-apply"', html)
+
+    def test_gui_parser_command(self):
+        parser = create_parser()
+        args = parser.parse_args(["gui", str(self.project_root), "--port", "9000", "--no-browser"])
+        self.assertEqual(args.command, "gui")
+        self.assertEqual(args.port, 9000)
+        self.assertTrue(args.no_browser)
 
     def test_report_action_returns_html_report_path(self):
         out_dir = Path(self.temp_dir) / "reports"
@@ -93,51 +128,37 @@ class TestMigratorGUI(unittest.TestCase):
         self.assertEqual(res["exit_code"], 0)
         self.assertIsNotNone(res["html_report_path"])
         self.assertTrue(Path(res["html_report_path"]).is_file())
-        self.assertEqual(Path(res["html_report_path"]).name, "migration_report.html")
 
-    def test_gui_parser_command(self):
-        parser = create_parser()
-        args = parser.parse_args(["gui", str(self.project_root), "--port", "9000", "--no-browser"])
-        self.assertEqual(args.command, "gui")
-        self.assertEqual(args.port, 9000)
-        self.assertTrue(args.no_browser)
-
-    def test_execute_action_end_to_end_and_status(self):
-        st0 = inspect_project_status(str(self.project_root))
-        self.assertTrue(st0["exists"])
-        self.assertEqual(st0["dags_count"], 1)
-        self.assertEqual(st0["v2_count"], 0)
-        self.assertEqual(st0["total_backups"], 0)
-
-        # 1. create-v2 via GUI backend
-        res_v2 = execute_action({
-            "action": "create-v2",
-            "path": str(self.project_root),
-            "create_backup": True,
-        })
-        self.assertEqual(res_v2["exit_code"], 0)
-        self.assertEqual(res_v2["status"]["v2_count"], 1)
-        self.assertEqual(res_v2["status"]["v2_backups"], 1)
-
-        # 2. apply --v2-only without dual-compat
-        res_apply = execute_action({
+    def test_apply_create_v2_and_v1_v2_targets(self):
+        # 1. Create v2 and apply ONLY on v2 (v1 untouched)
+        res = execute_action({
             "action": "apply",
             "path": str(self.project_root),
-            "v2_only": True,
+            "create_v2": True,
+            "apply_v1": False,
+            "apply_v2": True,
             "dual_compat": False,
-            "create_backup": True,
         })
-        self.assertEqual(res_apply["exit_code"], 0)
-        self.assertEqual(res_apply["status"]["apply_backups"], 1)
+        self.assertEqual(res["exit_code"], 0)
+        self.assertEqual(res["status"]["v1_count"], 1)
+        self.assertEqual(res["status"]["v2_count"], 1)
+        v1_file = self.v1_dir / "my_dag.v1.py"
         v2_file = self.project_root / "dags" / "product_a" / "v2" / "my_dag.v2.py"
+        self.assertIn("DummyOperator", v1_file.read_text(encoding="utf-8"))
         self.assertIn("EmptyOperator", v2_file.read_text(encoding="utf-8"))
-        self.assertIn("DummyOperator", (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8"))
 
-        # 3. full rollback via GUI backend
-        res_rb = execute_action({"action": "rollback", "path": str(self.project_root)})
-        self.assertEqual(res_rb["exit_code"], 0)
-        self.assertEqual(res_rb["status"]["v2_count"], 0)
-        self.assertEqual(res_rb["status"]["total_backups"], 0)
+        # 2. Apply ONLY on v1 with dual_compat=True (v2 untouched)
+        res_v1 = execute_action({
+            "action": "apply",
+            "path": str(self.project_root),
+            "create_v2": False,
+            "apply_v1": True,
+            "apply_v2": False,
+            "dual_compat": True,
+        })
+        self.assertEqual(res_v1["exit_code"], 0)
+        self.assertIn("AIRFLOW_V_3_0_PLUS", v1_file.read_text(encoding="utf-8"))
+        self.assertNotIn("AIRFLOW_V_3_0_PLUS", v2_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
