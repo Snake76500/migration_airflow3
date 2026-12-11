@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+from .backup import BackupManager
 from .v2_creator import _find_dags_dirs, find_v1_dirs, find_v2_dirs
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
@@ -79,6 +80,12 @@ def build_cli_steps(payload: Dict[str, Any]) -> List[List[str]]:
 
         return steps
 
+    if action == "rollback":
+        argv = ["rollback", path]
+        if payload.get("v2_only"):
+            argv.append("--v2-only")
+        return [argv]
+
     raise ValueError(f"Action non reconnue : {action}")
 
 
@@ -95,6 +102,9 @@ def inspect_project_status(path_str: str) -> Dict[str, Any]:
     dags_dirs = _find_dags_dirs(resolved) if is_dir else []
     v1_dirs = find_v1_dirs(str(resolved)) if is_dir else []
     v2_dirs = find_v2_dirs(str(resolved)) if is_dir else []
+    backups = BackupManager(str(resolved)).list_backups() if exists else []
+    v2_backups = [b for b in backups if BackupManager._is_v2_snapshot(b)]
+    apply_backups = [b for b in backups if not BackupManager._is_v2_snapshot(b)]
 
     return {
         "resolved_path": str(resolved),
@@ -102,6 +112,9 @@ def inspect_project_status(path_str: str) -> Dict[str, Any]:
         "dags_count": len(dags_dirs),
         "v1_count": len(v1_dirs),
         "v2_count": len(v2_dirs),
+        "total_backups": len(backups),
+        "apply_backups": len(apply_backups),
+        "v2_backups": len(v2_backups),
     }
 
 
@@ -296,7 +309,17 @@ def _render_html(initial_path: str) -> str:
       color: #fff;
     }}
     button.primary:hover, a.btn-link.primary:hover {{ background: var(--primary-hover); }}
+    button.danger {{
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+    }}
+    button.danger:hover {{ filter: brightness(0.92); }}
     button:disabled {{ opacity: 0.55; cursor: not-allowed; }}
+    .check-item.disabled {{
+      opacity: 0.45;
+      cursor: not-allowed;
+    }}
     a.btn-link[hidden] {{ display: none; }}
     .field {{
       display: flex;
@@ -440,8 +463,8 @@ def _render_html(initial_path: str) -> str:
                 <input type="checkbox" id="opt-apply-v1" checked />
                 <span><strong>v1</strong></span>
               </label>
-              <label class="check-item">
-                <input type="checkbox" id="opt-apply-v2" />
+              <label class="check-item" id="label-apply-v2">
+                <input type="checkbox" id="opt-apply-v2" disabled />
                 <span><strong>v2</strong></span>
               </label>
             </div>
@@ -449,6 +472,8 @@ def _render_html(initial_path: str) -> str:
         </div>
         <div class="card-footer">
           <button type="button" class="primary" id="btn-apply">⚡ Lancer l'apply</button>
+          <button type="button" class="danger" id="btn-rollback" disabled>↩️ Rollback</button>
+          <button type="button" id="btn-rollback-v2" disabled>↩️ Rollback v2 seul</button>
         </div>
       </section>
     </div>
@@ -470,19 +495,33 @@ def _render_html(initial_path: str) -> str:
     const openReportLink = document.getElementById("open-report-link");
     const btnReport = document.getElementById("btn-report");
     const btnApply = document.getElementById("btn-apply");
+    const btnRollback = document.getElementById("btn-rollback");
+    const btnRollbackV2 = document.getElementById("btn-rollback-v2");
 
     const optDualCompat = document.getElementById("opt-dual-compat");
     const optCreateV2 = document.getElementById("opt-create-v2");
     const optApplyV1 = document.getElementById("opt-apply-v1");
     const optApplyV2 = document.getElementById("opt-apply-v2");
+    const labelApplyV2 = document.getElementById("label-apply-v2");
+
+    let lastStatus = {{ total_backups: 0, v2_backups: 0 }};
 
     pathInput.value = {escaped_initial};
 
-    function updateApplyButton() {{
+    function updateApplyControls() {{
+      const canSelectV2 = optCreateV2.checked;
+      optApplyV2.disabled = !canSelectV2;
+      labelApplyV2.classList.toggle("disabled", !canSelectV2);
+      if (!canSelectV2) {{
+        optApplyV2.checked = false;
+      }}
       btnApply.disabled = !(optCreateV2.checked || optApplyV1.checked || optApplyV2.checked);
+      btnRollback.disabled = !(lastStatus && lastStatus.total_backups > 0);
+      btnRollbackV2.disabled = !(lastStatus && lastStatus.v2_backups > 0);
     }}
 
     function renderStatus(st) {{
+      lastStatus = st || {{ total_backups: 0, v2_backups: 0 }};
       statusBar.replaceChildren();
       const addPill = (text, cls = "") => {{
         const span = document.createElement("span");
@@ -492,11 +531,18 @@ def _render_html(initial_path: str) -> str:
       }};
       if (!st.exists) {{
         addPill("❌ Chemin introuvable", "err");
+        updateApplyControls();
         return;
       }}
       addPill("✓ Chemin valide", "ok");
       addPill(`v1 : ${{st.v1_count}}`);
       addPill(`v2 : ${{st.v2_count}}`);
+      if (st.total_backups > 0) {{
+        addPill(`📦 Sauvegardes : ${{st.total_backups}} (apply: ${{st.apply_backups}}, v2: ${{st.v2_backups}})`, "warn");
+      }} else {{
+        addPill("Aucune sauvegarde");
+      }}
+      updateApplyControls();
     }}
 
     async function refreshStatus() {{
@@ -510,6 +556,8 @@ def _render_html(initial_path: str) -> str:
     async function runPayload(payload) {{
       btnReport.disabled = true;
       btnApply.disabled = true;
+      btnRollback.disabled = true;
+      btnRollbackV2.disabled = true;
       execBadge.className = "pill warn";
       execBadge.textContent = "Exécution en cours…";
       consoleOutput.textContent = "Exécution en cours…";
@@ -536,7 +584,7 @@ def _render_html(initial_path: str) -> str:
         consoleOutput.textContent = String(err);
       }} finally {{
         btnReport.disabled = false;
-        updateApplyButton();
+        updateApplyControls();
       }}
     }}
 
@@ -557,11 +605,27 @@ def _render_html(initial_path: str) -> str:
         dual_compat: optDualCompat.checked,
         create_v2: optCreateV2.checked,
         apply_v1: optApplyV1.checked,
-        apply_v2: optApplyV2.checked,
+        apply_v2: optCreateV2.checked && optApplyV2.checked,
       }});
     }});
 
-    [optCreateV2, optApplyV1, optApplyV2].forEach((cb) => cb.addEventListener("change", updateApplyButton));
+    btnRollback.addEventListener("click", () => {{
+      runPayload({{
+        action: "rollback",
+        path: pathInput.value.trim() || ".",
+        v2_only: false,
+      }});
+    }});
+
+    btnRollbackV2.addEventListener("click", () => {{
+      runPayload({{
+        action: "rollback",
+        path: pathInput.value.trim() || ".",
+        v2_only: true,
+      }});
+    }});
+
+    [optCreateV2, optApplyV1, optApplyV2].forEach((cb) => cb.addEventListener("change", updateApplyControls));
     pathInput.addEventListener("change", refreshStatus);
 
     document.getElementById("browse-btn").addEventListener("click", async () => {{
@@ -575,7 +639,7 @@ def _render_html(initial_path: str) -> str:
       }} catch (_) {{}}
     }});
 
-    updateApplyButton();
+    updateApplyControls();
     refreshStatus();
   </script>
 </body>

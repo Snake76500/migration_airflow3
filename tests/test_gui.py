@@ -95,6 +95,15 @@ class TestMigratorGUI(unittest.TestCase):
             }),
             [["create-v2", "/proj"]],
         )
+        # Rollback (full and v2-only)
+        self.assertEqual(
+            build_cli_steps({"action": "rollback", "path": "/proj", "v2_only": False}),
+            [["rollback", "/proj"]],
+        )
+        self.assertEqual(
+            build_cli_steps({"action": "rollback", "path": "/proj", "v2_only": True}),
+            [["rollback", "/proj", "--v2-only"]],
+        )
         # Nothing checked -> error
         with self.assertRaises(ValueError):
             build_cli_steps({"action": "apply", "path": "/proj"})
@@ -107,8 +116,10 @@ class TestMigratorGUI(unittest.TestCase):
         self.assertIn('id="opt-dual-compat"', html)
         self.assertIn('id="opt-create-v2"', html)
         self.assertIn('id="opt-apply-v1"', html)
-        self.assertIn('id="opt-apply-v2"', html)
+        self.assertIn('id="opt-apply-v2" disabled', html)
         self.assertIn('id="btn-apply"', html)
+        self.assertIn('id="btn-rollback"', html)
+        self.assertIn('id="btn-rollback-v2"', html)
 
     def test_gui_parser_command(self):
         parser = create_parser()
@@ -159,6 +170,20 @@ class TestMigratorGUI(unittest.TestCase):
         self.assertEqual(res_v1["exit_code"], 0)
         self.assertIn("AIRFLOW_V_3_0_PLUS", v1_file.read_text(encoding="utf-8"))
         self.assertNotIn("AIRFLOW_V_3_0_PLUS", v2_file.read_text(encoding="utf-8"))
+        self.assertEqual(res_v1["status"]["total_backups"], 2)
+
+        # 3. Rollback v2 only keeps v1 migration
+        res_rb_v2 = execute_action({"action": "rollback", "path": str(self.project_root), "v2_only": True})
+        self.assertEqual(res_rb_v2["exit_code"], 0)
+        self.assertFalse(v2_file.exists())
+        self.assertIn("AIRFLOW_V_3_0_PLUS", v1_file.read_text(encoding="utf-8"))
+        self.assertEqual(res_rb_v2["status"]["apply_backups"], 1)
+
+        # 4. Full rollback restores v1 and clears backups
+        res_rb_all = execute_action({"action": "rollback", "path": str(self.project_root), "v2_only": False})
+        self.assertEqual(res_rb_all["exit_code"], 0)
+        self.assertIn("DummyOperator", v1_file.read_text(encoding="utf-8"))
+        self.assertEqual(res_rb_all["status"]["total_backups"], 0)
 
 
 if __name__ == "__main__":
