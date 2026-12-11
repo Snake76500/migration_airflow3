@@ -225,6 +225,31 @@ class TestV2Creator(unittest.TestCase):
         self.assertIn("DummyOperator", v1_restored)
         self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
+    def test_apply_v2_only_modifies_only_v2_and_supports_rollback(self):
+        parser = create_parser()
+
+        # First create v2 directories without migrating
+        create_v2_from_v1(str(self.project_root), create_backup=False)
+        v2_file = self.project_root / "dags" / "product_a" / "v2" / "my_dag.v2.py"
+        self.assertIn("DummyOperator", v2_file.read_text(encoding="utf-8"))
+
+        # Apply modifications only on v2
+        args_apply_v2 = parser.parse_args(["apply", str(self.project_root), "--v2-only"])
+        self.assertEqual(handle_apply(args_apply_v2), 0)
+
+        # v2 is migrated, v1 is completely untouched
+        self.assertIn("EmptyOperator", v2_file.read_text(encoding="utf-8"))
+        self.assertNotIn("DummyOperator", v2_file.read_text(encoding="utf-8"))
+        v1_content = (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8")
+        self.assertIn("DummyOperator", v1_content)
+        self.assertNotIn("EmptyOperator", v1_content)
+
+        # Rollback restores v2 back to its pre-apply content and cleans up backup
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+        self.assertIn("DummyOperator", v2_file.read_text(encoding="utf-8"))
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

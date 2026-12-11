@@ -7,9 +7,10 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from .backup import BackupManager
 from .engine import MigrationEngine
 from .reporter import MigrationReporter
-from .v2_creator import create_v2_from_v1, V2CreationResult
+from .v2_creator import create_v2_from_v1, find_v2_dirs, V2CreationResult
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -99,6 +100,14 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Écraser un répertoire 'v2' existant lors de l'utilisation de --create-v2",
+    )
+    apply_parser.add_argument(
+        "--v2-only",
+        "--only-v2",
+        dest="v2_only",
+        action="store_true",
+        default=False,
+        help="Appliquer les modifications uniquement sur les répertoires 'v2' existants dans 'dags' sans toucher à 'v1'",
     )
 
     # Command: create-v2 (duplicate dags/**/v1 -> dags/**/v2 and rename files)
@@ -234,6 +243,7 @@ def handle_create_v2(args: argparse.Namespace) -> int:
 def handle_apply(args: argparse.Namespace) -> int:
     dual_compat = getattr(args, "dual_compat", False)
     using_create_v2 = getattr(args, "create_v2", False)
+    using_v2_only = getattr(args, "v2_only", False)
 
     if using_create_v2:
         v2_result = create_v2_from_v1(
@@ -247,8 +257,60 @@ def handle_apply(args: argparse.Namespace) -> int:
         if not target_paths:
             print("ℹ️  Aucun nouveau répertoire v2 à migrer.")
             return 0
+    elif using_v2_only:
+        v2_dirs = find_v2_dirs(args.path)
+        if not v2_dirs:
+            print("ℹ️  Aucun répertoire 'v2' trouvé dans 'dags'. Utilisez --create-v2 ou 'create-v2' pour les créer.")
+            return 0
+        target_paths = [str(d) for d in v2_dirs]
     else:
         target_paths = [args.path]
+
+    if using_v2_only and not using_create_v2:
+        engines_to_apply = []
+        all_files_to_backup = []
+
+        for target_path in target_paths:
+            engine = MigrationEngine(target_path, dual_compat=dual_compat)
+            summary = engine.analyze()
+            files_to_modify = [p for p in summary.plans if p.has_changes]
+
+            if not files_to_modify:
+                print(f"✓ Aucune modification automatique requise ou applicable pour {target_path}.")
+                continue
+
+            reporter = MigrationReporter(summary)
+            reporter.print_console_summary(show_diffs=True)
+
+            if args.interactive:
+                confirm = input(
+                    f"\n❓ Souhaitez-vous appliquer ces modifications à {len(files_to_modify)} fichier(s) ? [O/n] : "
+                )
+                if confirm.strip().lower() not in ("o", "oui", "y", "yes", ""):
+                    print("Modification annulée par l'utilisateur.")
+                    continue
+
+            engines_to_apply.append(engine)
+            all_files_to_backup.extend(p.file_path for p in files_to_modify)
+
+        if not engines_to_apply:
+            return 0
+
+        backup_path = None
+        if not args.no_backup and all_files_to_backup:
+            backup_path = BackupManager(args.path).create_backup(all_files_to_backup, backup_type="apply")
+
+        total_modified = 0
+        for engine in engines_to_apply:
+            apply_summary = engine.apply(create_backup=False)
+            total_modified += apply_summary.files_modified
+
+        print(f"\n✅ {total_modified} fichier(s) mis à jour avec succès dans v2 pour Airflow 3 !")
+        if backup_path:
+            print(f"📦 Sauvegarde créée dans : {backup_path}")
+            print("   (Pour annuler à tout moment : python migrate.py rollback)")
+        print()
+        return 0
 
     total_modified = 0
     for target_path in target_paths:
