@@ -164,6 +164,33 @@ class TestV2Creator(unittest.TestCase):
         self.assertTrue((self.v1_dir / "my_dag.v1.py").exists())
         self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
+    def test_rollback_after_apply_then_create_v2_restores_both(self):
+        parser = create_parser()
+
+        # 1. Classic apply modifies v1 files
+        args_apply = parser.parse_args(["apply", str(self.project_root)])
+        self.assertEqual(handle_apply(args_apply), 0)
+        v1_after_apply = (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8")
+        self.assertIn("EmptyOperator", v1_after_apply)
+        self.assertNotIn("DummyOperator", v1_after_apply)
+
+        # 2. Followed by create-v2
+        args_create_v2 = parser.parse_args(["create-v2", str(self.project_root)])
+        self.assertEqual(handle_create_v2(args_create_v2), 0)
+        v2_a = self.project_root / "dags" / "product_a" / "v2"
+        self.assertTrue((v2_a / "my_dag.v2.py").exists())
+
+        # 3. Single rollback must remove v2 AND restore original v1 files from apply
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+
+        self.assertFalse(v2_a.exists())
+        self.assertFalse((self.project_root / "dags" / "domain" / "product_b" / "v2").exists())
+        v1_restored = (self.v1_dir / "my_dag.v1.py").read_text(encoding="utf-8")
+        self.assertIn("DummyOperator", v1_restored)
+        self.assertNotIn("EmptyOperator", v1_restored)
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

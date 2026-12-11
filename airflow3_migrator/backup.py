@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional
 
@@ -34,7 +35,7 @@ class BackupManager:
         newly created directories such as 'v2' copies) under ~/.airflow_migration_backups.
         Returns the path to the created backup directory.
         """
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         snapshot_dir = self.backup_dir / f"backup_{timestamp}"
         snapshot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -99,30 +100,34 @@ class BackupManager:
                 shutil.rmtree(self.backup_root)
 
     def restore_latest(self) -> Optional[int]:
-        """Restores files from the most recent backup and removes it. Returns number of restored files."""
+        """
+        Restores all pending backup snapshots in reverse chronological order
+        (newest to oldest) and removes the backup directory.
+        Returns total number of restored files and removed created directories.
+        """
         backups = self.list_backups()
         if not backups:
             self._cleanup_backup_dirs()
             return None
 
-        latest = backups[0]
-        backup_path = Path(latest["backup_dir"])
         restored_count = 0
+        for snapshot in backups:
+            backup_path = Path(snapshot["backup_dir"])
 
-        # Remove directories created during the operation (e.g. v2 copies)
-        for dir_str in latest.get("created_dirs", []):
-            created_dir = Path(dir_str)
-            if created_dir.exists():
-                shutil.rmtree(created_dir)
-                restored_count += 1
+            # Remove directories created during this operation (e.g. v2 copies)
+            for dir_str in snapshot.get("created_dirs", []):
+                created_dir = Path(dir_str)
+                if created_dir.exists():
+                    shutil.rmtree(created_dir)
+                    restored_count += 1
 
-        for file_info in latest["files"]:
-            orig = Path(file_info["original_path"])
-            src = backup_path / file_info["relative_path"]
-            if src.exists():
-                orig.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, orig)
-                restored_count += 1
+            for file_info in snapshot.get("files", []):
+                orig = Path(file_info["original_path"])
+                src = backup_path / file_info["relative_path"]
+                if src.exists():
+                    orig.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, orig)
+                    restored_count += 1
 
         self._cleanup_backup_dirs()
         return restored_count
