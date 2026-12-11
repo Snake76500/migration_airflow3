@@ -24,9 +24,14 @@ class BackupManager:
         project_name = self.workspace_root.name or "root"
         self.backup_dir = self.backup_root / f"{project_name}_{project_hash}"
 
-    def create_backup(self, files_to_backup: List[str]) -> Path:
+    def create_backup(
+        self,
+        files_to_backup: List[str],
+        created_dirs: Optional[List[str]] = None,
+    ) -> Path:
         """
-        Creates a timestamped snapshot of specified files under ~/.airflow_migration_backups.
+        Creates a timestamped snapshot of specified files (and optionally tracks
+        newly created directories such as 'v2' copies) under ~/.airflow_migration_backups.
         Returns the path to the created backup directory.
         """
         timestamp = time.strftime("%Y%m%d_%H%M%S")
@@ -38,6 +43,7 @@ class BackupManager:
             "created_at": time.asctime(),
             "workspace_root": str(self.workspace_root),
             "files": [],
+            "created_dirs": [str(Path(d).resolve()) for d in (created_dirs or [])],
         }
 
         for file_str in files_to_backup:
@@ -102,6 +108,13 @@ class BackupManager:
         latest = backups[0]
         backup_path = Path(latest["backup_dir"])
         restored_count = 0
+
+        # Remove directories created during the operation (e.g. v2 copies)
+        for dir_str in latest.get("created_dirs", []):
+            created_dir = Path(dir_str)
+            if created_dir.exists():
+                shutil.rmtree(created_dir)
+                restored_count += 1
 
         for file_info in latest["files"]:
             orig = Path(file_info["original_path"])

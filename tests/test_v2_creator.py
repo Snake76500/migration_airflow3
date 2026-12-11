@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from airflow3_migrator.cli import create_parser, handle_apply, handle_create_v2
+from airflow3_migrator.cli import create_parser, handle_apply, handle_create_v2, handle_rollback
 from airflow3_migrator.v2_creator import create_v2_from_v1
 
 
@@ -109,6 +109,60 @@ class TestV2Creator(unittest.TestCase):
         v2_content = v2_file.read_text(encoding="utf-8")
         self.assertIn("EmptyOperator", v2_content)
         self.assertNotIn("DummyOperator", v2_content)
+
+    def test_rollback_after_create_v2_removes_created_dirs_and_backup(self):
+        parser = create_parser()
+        args_create = parser.parse_args(["create-v2", str(self.project_root)])
+        self.assertEqual(handle_create_v2(args_create), 0)
+
+        v2_a = self.project_root / "dags" / "product_a" / "v2"
+        v2_b = self.project_root / "dags" / "domain" / "product_b" / "v2"
+        self.assertTrue(v2_a.exists())
+        self.assertTrue(v2_b.exists())
+        self.assertTrue((self.fake_home / ".airflow_migration_backups").exists())
+
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+
+        self.assertFalse(v2_a.exists())
+        self.assertFalse(v2_b.exists())
+        self.assertTrue(self.v1_dir.exists())
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
+
+    def test_rollback_after_create_v2_force_restores_previous_v2(self):
+        parser = create_parser()
+        v2_a = self.project_root / "dags" / "product_a" / "v2"
+        v2_a.mkdir(parents=True, exist_ok=True)
+        old_file = v2_a / "legacy_v2.py"
+        old_file.write_text("# previous v2 content\n", encoding="utf-8")
+
+        args_force = parser.parse_args(["create-v2", str(self.project_root), "--force"])
+        self.assertEqual(handle_create_v2(args_force), 0)
+        self.assertFalse(old_file.exists())
+        self.assertTrue((v2_a / "my_dag.v2.py").exists())
+
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+        self.assertTrue(old_file.exists())
+        self.assertEqual(old_file.read_text(encoding="utf-8"), "# previous v2 content\n")
+        self.assertFalse((v2_a / "my_dag.v2.py").exists())
+        self.assertFalse((self.project_root / "dags" / "domain" / "product_b" / "v2").exists())
+
+    def test_rollback_after_apply_with_create_v2(self):
+        parser = create_parser()
+        args_apply = parser.parse_args(["apply", str(self.project_root), "--create-v2"])
+        self.assertEqual(handle_apply(args_apply), 0)
+
+        v2_a = self.project_root / "dags" / "product_a" / "v2"
+        self.assertTrue((v2_a / "my_dag.v2.py").exists())
+
+        args_rollback = parser.parse_args(["rollback", str(self.project_root)])
+        self.assertEqual(handle_rollback(args_rollback), 0)
+
+        self.assertFalse(v2_a.exists())
+        self.assertFalse((self.project_root / "dags" / "domain" / "product_b" / "v2").exists())
+        self.assertTrue((self.v1_dir / "my_dag.v1.py").exists())
+        self.assertFalse((self.fake_home / ".airflow_migration_backups").exists())
 
 
 if __name__ == "__main__":

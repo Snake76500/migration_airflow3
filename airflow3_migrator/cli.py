@@ -109,6 +109,7 @@ def create_parser() -> argparse.ArgumentParser:
     create_v2_parser.add_argument("path", nargs="?", default=".", help="Chemin du projet ou du répertoire dags (défaut: .)")
     create_v2_parser.add_argument("--dry-run", action="store_true", help="Simuler sans créer ni renommer de fichiers")
     create_v2_parser.add_argument("--force", action="store_true", help="Écraser les répertoires 'v2' existants")
+    create_v2_parser.add_argument("--no-backup", action="store_true", help="Ne pas créer de sauvegarde pour le rollback")
 
     # Command: rollback (restore previous backup)
     rollback_parser = subparsers.add_parser("rollback", help="Restaurer la dernière sauvegarde de sécurité")
@@ -206,19 +207,33 @@ def _print_v2_result(result: V2CreationResult, dry_run: bool = False) -> None:
         f"\n✅ {prefix}{len(result.created_dirs)} répertoire(s) v2 créé(s), "
         f"{len(result.renamed_files)} fichier(s) renommé(s)."
     )
+    if not dry_run and result.backup_path:
+        print(f"📦 Sauvegarde créée dans : {result.backup_path}")
+        print("   (Pour annuler à tout moment : python migrate.py rollback)")
 
 
 def handle_create_v2(args: argparse.Namespace) -> int:
-    result = create_v2_from_v1(args.path, dry_run=args.dry_run, force=args.force)
+    result = create_v2_from_v1(
+        args.path,
+        dry_run=args.dry_run,
+        force=args.force,
+        create_backup=not getattr(args, "no_backup", False),
+    )
     _print_v2_result(result, dry_run=args.dry_run)
     return 0
 
 
 def handle_apply(args: argparse.Namespace) -> int:
     dual_compat = getattr(args, "dual_compat", False)
+    using_create_v2 = getattr(args, "create_v2", False)
 
-    if getattr(args, "create_v2", False):
-        v2_result = create_v2_from_v1(args.path, dry_run=False, force=getattr(args, "force_v2", False))
+    if using_create_v2:
+        v2_result = create_v2_from_v1(
+            args.path,
+            dry_run=False,
+            force=getattr(args, "force_v2", False),
+            create_backup=not args.no_backup,
+        )
         _print_v2_result(v2_result, dry_run=False)
         target_paths = [str(dst) for _, dst in v2_result.created_dirs]
         if not target_paths:
@@ -250,7 +265,8 @@ def handle_apply(args: argparse.Namespace) -> int:
                 print("Modification annulée par l'utilisateur.")
                 continue
 
-        apply_summary = engine.apply(create_backup=not args.no_backup)
+        # When --create-v2 is active, the root backup already tracks the created v2 dirs
+        apply_summary = engine.apply(create_backup=(not args.no_backup and not using_create_v2))
         total_modified += apply_summary.files_modified
         print(f"\n✅ {apply_summary.files_modified} fichier(s) mis à jour avec succès pour Airflow 3 !")
         if apply_summary.backup_path:
