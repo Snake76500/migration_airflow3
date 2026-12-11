@@ -29,7 +29,7 @@ def build_cli_argv(payload: Dict[str, Any]) -> List[str]:
     action = str(payload.get("action", "scan")).strip()
     path = str(payload.get("path", ".") or ".").strip()
 
-    if action not in ("scan", "report", "create-v2", "apply", "rollback", "check"):
+    if action not in ("scan", "report", "create-v2", "apply", "rollback"):
         raise ValueError(f"Action non reconnue : {action}")
 
     argv: List[str] = [action, path]
@@ -74,10 +74,6 @@ def build_cli_argv(payload: Dict[str, Any]) -> List[str]:
     elif action == "rollback":
         if payload.get("v2_only"):
             argv.append("--v2-only")
-
-    elif action == "check":
-        if payload.get("dual_compat"):
-            argv.append("--dual-compat")
 
     return argv
 
@@ -135,12 +131,22 @@ def execute_action(payload: Dict[str, Any]) -> Dict[str, Any]:
     combined = raw_output + (("\n" + raw_error) if raw_error else "")
     clean_output = ANSI_ESCAPE_RE.sub("", combined)
 
+    html_report_path: Optional[str] = None
+    if payload.get("action") == "report" and exit_code == 0:
+        fmt = str(payload.get("report_format", "html"))
+        if fmt in ("html", "all"):
+            out_dir = Path(str(payload.get("output_dir", ".") or ".")).expanduser().resolve()
+            candidate = out_dir / "migration_report.html"
+            if candidate.is_file():
+                html_report_path = str(candidate)
+
     return {
         "exit_code": exit_code,
         "argv": argv,
         "command": "python3 migrate.py " + " ".join(argv),
         "output": clean_output,
         "elapsed_ms": elapsed_ms,
+        "html_report_path": html_report_path,
         "status": inspect_project_status(str(payload.get("path", ".") or ".")),
     }
 
@@ -304,29 +310,36 @@ def _render_html(initial_path: str) -> str:
     .pill.ok {{ color: var(--success); border-color: var(--success); }}
     .pill.warn {{ color: var(--warn); border-color: var(--warn); }}
     .pill.err {{ color: var(--danger); border-color: var(--danger); }}
-    .actions-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-      gap: 10px;
-    }}
-    .action-choice {{
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      padding: 12px;
-      border-radius: 10px;
-      border: 2px solid var(--border);
+    .action-select {{
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
       background: var(--surface-alt);
-      cursor: pointer;
-      transition: border-color 0.15s ease;
+      color: var(--text);
+      font-size: 0.96rem;
+      font-weight: 600;
     }}
-    .action-choice:has(input:checked) {{
-      border-color: var(--primary);
-      background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+    a.btn-link {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      text-decoration: none;
+      font-size: 0.86rem;
+      font-weight: 600;
     }}
-    .action-choice input {{ display: none; }}
-    .action-title {{ font-weight: 700; font-size: 0.95rem; }}
-    .action-desc {{ font-size: 0.8rem; color: var(--muted); }}
+    a.btn-link:hover {{ background: var(--primary-hover); }}
+    a.btn-link[hidden] {{ display: none; }}
+    .output-actions {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }}
     .options-grid {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
@@ -434,38 +447,13 @@ def _render_html(initial_path: str) -> str:
 
       <section class="card">
         <h2>2. Action à exécuter</h2>
-        <div class="actions-grid">
-          <label class="action-choice">
-            <input type="radio" name="action" value="scan" checked />
-            <span class="action-title">🔍 Scan</span>
-            <span class="action-desc">Analyse dry-run avec diffs</span>
-          </label>
-          <label class="action-choice">
-            <input type="radio" name="action" value="report" />
-            <span class="action-title">📄 Report</span>
-            <span class="action-desc">Rapports HTML / MD / JSON</span>
-          </label>
-          <label class="action-choice">
-            <input type="radio" name="action" value="create-v2" />
-            <span class="action-title">📁 Create V2</span>
-            <span class="action-desc">Duplique dags/**/v1 ➔ v2</span>
-          </label>
-          <label class="action-choice">
-            <input type="radio" name="action" value="apply" />
-            <span class="action-title">⚡ Apply</span>
-            <span class="action-desc">Applique la migration</span>
-          </label>
-          <label class="action-choice">
-            <input type="radio" name="action" value="rollback" />
-            <span class="action-title">↩️ Rollback</span>
-            <span class="action-desc">Restaure les sauvegardes</span>
-          </label>
-          <label class="action-choice">
-            <input type="radio" name="action" value="check" />
-            <span class="action-title">✅ Check</span>
-            <span class="action-desc">Vérification CI/CD</span>
-          </label>
-        </div>
+        <select id="action-select" name="action" class="action-select" aria-label="Action à exécuter">
+          <option value="scan">🔍 Scan — Analyser le projet sans modifier les fichiers (Dry-run)</option>
+          <option value="report">📄 Report — Générer les rapports (HTML / Markdown / JSON)</option>
+          <option value="create-v2">📁 Create V2 — Dupliquer dags/**/v1 ➔ v2 et renommer les fichiers</option>
+          <option value="apply">⚡ Apply — Appliquer les modifications de migration</option>
+          <option value="rollback">↩️ Rollback — Restaurer les sauvegardes</option>
+        </select>
       </section>
 
       <section class="card">
@@ -473,7 +461,7 @@ def _render_html(initial_path: str) -> str:
         <div class="options-grid">
           <fieldset class="opt-group">
             <legend>Compatibilité &amp; Sauvegarde</legend>
-            <label class="check-item" data-actions="scan report apply check">
+            <label class="check-item" data-actions="scan report apply">
               <input type="checkbox" id="opt-dual-compat" />
               <span><strong>Mode rétrocompatible (--dual-compat)</strong><br/><small>Génère les blocs <code>if AIRFLOW_V_3_0_PLUS:</code></small></span>
             </label>
@@ -541,7 +529,10 @@ def _render_html(initial_path: str) -> str:
     <section class="card">
       <div class="output-header">
         <h2 style="margin: 0;">4. Sortie d'exécution</h2>
-        <span id="exec-badge" class="pill">En attente</span>
+        <div class="output-actions">
+          <a id="open-report-link" class="btn-link" href="#" target="_blank" rel="noopener noreferrer" hidden>🌐 Ouvrir le rapport HTML</a>
+          <span id="exec-badge" class="pill">En attente</span>
+        </div>
       </div>
       <pre class="console" id="console-output" aria-live="polite">Prêt. Choisissez une action et cliquez sur « Lancer l'action ».</pre>
     </section>
@@ -550,18 +541,19 @@ def _render_html(initial_path: str) -> str:
   <script>
     const initialPath = {escaped_initial};
     const pathInput = document.getElementById("project-path");
+    const actionSelect = document.getElementById("action-select");
     const statusBar = document.getElementById("status-bar");
     const cmdPreview = document.getElementById("cmd-preview");
     const consoleOutput = document.getElementById("console-output");
     const execBadge = document.getElementById("exec-badge");
+    const openReportLink = document.getElementById("open-report-link");
     const runBtn = document.getElementById("run-btn");
     const runHint = document.getElementById("run-hint");
 
     pathInput.value = initialPath;
 
     function getSelectedAction() {{
-      const checked = document.querySelector('input[name="action"]:checked');
-      return checked ? checked.value : "scan";
+      return actionSelect.value || "scan";
     }}
 
     function collectPayload() {{
@@ -603,8 +595,6 @@ def _render_html(initial_path: str) -> str:
         }}
       }} else if (p.action === "rollback") {{
         if (p.v2_only) parts.push("--v2-only");
-      }} else if (p.action === "check") {{
-        if (p.dual_compat) parts.push("--dual-compat");
       }}
       return parts.join(" ");
     }}
@@ -721,6 +711,7 @@ def _render_html(initial_path: str) -> str:
       e.preventDefault();
       const payload = collectPayload();
       runBtn.disabled = true;
+      openReportLink.hidden = true;
       execBadge.className = "pill warn";
       execBadge.textContent = "Exécution en cours…";
       consoleOutput.textContent = `$ ${{buildCommandText(payload)}}\n\nExécution en cours…`;
@@ -733,6 +724,12 @@ def _render_html(initial_path: str) -> str:
         }});
         const data = await res.json();
         if (data.status) renderStatus(data.status);
+        if (data.html_report_path) {{
+          openReportLink.href = `/api/report?path=${{encodeURIComponent(data.html_report_path)}}`;
+          openReportLink.hidden = false;
+        }} else {{
+          openReportLink.hidden = true;
+        }}
         const ok = data.exit_code === 0;
         execBadge.className = ok ? "pill ok" : "pill err";
         execBadge.textContent = `${{ok ? "Succès" : "Code retour " + data.exit_code}} (${{data.elapsed_ms}} ms)`;
@@ -782,6 +779,19 @@ def _make_handler(initial_path: str):
                 qs = parse_qs(parsed.query)
                 target_path = qs.get("path", [initial_path])[0]
                 self._send_json(inspect_project_status(target_path))
+            elif parsed.path == "/api/report":
+                qs = parse_qs(parsed.query)
+                report_path_str = qs.get("path", [""])[0]
+                report_path = Path(report_path_str).expanduser().resolve() if report_path_str else None
+                if report_path and report_path.is_file() and report_path.name == "migration_report.html":
+                    content = report_path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(content)))
+                    self.end_headers()
+                    self.wfile.write(content)
+                else:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Rapport HTML introuvable")
             else:
                 self.send_error(HTTPStatus.NOT_FOUND)
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from airflow3_migrator.cli import create_parser
-from airflow3_migrator.gui import build_cli_argv, execute_action, inspect_project_status
+from airflow3_migrator.gui import _render_html, build_cli_argv, execute_action, inspect_project_status
 
 
 class TestMigratorGUI(unittest.TestCase):
@@ -72,10 +72,28 @@ class TestMigratorGUI(unittest.TestCase):
             build_cli_argv({"action": "rollback", "path": "/proj", "v2_only": True}),
             ["rollback", "/proj", "--v2-only"],
         )
-        self.assertEqual(
-            build_cli_argv({"action": "check", "path": "/proj", "dual_compat": True}),
-            ["check", "/proj", "--dual-compat"],
-        )
+        with self.assertRaises(ValueError):
+            build_cli_argv({"action": "check", "path": "/proj"})
+
+    def test_gui_html_uses_select_dropdown_and_excludes_check(self):
+        html = _render_html("/proj")
+        self.assertIn('<select id="action-select"', html)
+        self.assertNotIn('value="check"', html)
+        self.assertIn('id="open-report-link"', html)
+        self.assertIn('target="_blank"', html)
+
+    def test_report_action_returns_html_report_path(self):
+        out_dir = Path(self.temp_dir) / "reports"
+        res = execute_action({
+            "action": "report",
+            "path": str(self.project_root),
+            "report_format": "html",
+            "output_dir": str(out_dir),
+        })
+        self.assertEqual(res["exit_code"], 0)
+        self.assertIsNotNone(res["html_report_path"])
+        self.assertTrue(Path(res["html_report_path"]).is_file())
+        self.assertEqual(Path(res["html_report_path"]).name, "migration_report.html")
 
     def test_gui_parser_command(self):
         parser = create_parser()
