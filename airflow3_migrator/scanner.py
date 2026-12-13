@@ -4,7 +4,7 @@ Project file scanner for Airflow projects.
 
 import os
 from pathlib import Path
-from typing import List, Set, Dict
+from typing import List, Optional, Set, Dict
 from enum import Enum
 
 
@@ -45,11 +45,17 @@ DEPENDENCY_FILENAMES = {
 class ProjectScanner:
     """Scans project directory and categorizes files to be migrated."""
 
-    def __init__(self, root_path: str, custom_ignore: Set[str] = None):
+    def __init__(
+        self,
+        root_path: str,
+        custom_ignore: Optional[Set[str]] = None,
+        exclude_paths: Optional[Set[Path]] = None,
+    ):
         self.root_path = Path(root_path).resolve()
         self.ignore_dirs = set(IGNORE_DIRS)
         if custom_ignore:
             self.ignore_dirs.update(custom_ignore)
+        self.exclude_paths = {Path(p).resolve() for p in (exclude_paths or set())}
 
     def scan(self) -> List[Dict[str, any]]:
         """
@@ -70,8 +76,14 @@ class ProjectScanner:
             return scanned_files
 
         for root, dirs, files in os.walk(self.root_path):
-            # Modify dirs in-place to avoid scanning ignored directories
-            dirs[:] = [d for d in dirs if d not in self.ignore_dirs and not d.startswith(".")]
+            # Modify dirs in-place to avoid scanning ignored or excluded directories
+            dirs[:] = [
+                d
+                for d in dirs
+                if d not in self.ignore_dirs
+                and not d.startswith(".")
+                and (Path(root) / d).resolve() not in self.exclude_paths
+            ]
 
             for filename in files:
                 file_path = Path(root) / filename

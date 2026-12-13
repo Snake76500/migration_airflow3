@@ -56,10 +56,34 @@ class TestMigratorGUI(unittest.TestCase):
             }),
             [["apply", "/proj", "--v2-only", "--dual-compat"]],
         )
-        # Apply both v1 and v2
+        # Apply both v1 and v2 (versioned dirs only)
         self.assertEqual(
             build_cli_steps({"action": "apply", "path": "/proj", "apply_v1": True, "apply_v2": True}),
+            [["apply", "/proj", "--v1-only", "--v2-only"]],
+        )
+        # Apply both v1, v2, and other files -> whole project
+        self.assertEqual(
+            build_cli_steps({
+                "action": "apply",
+                "path": "/proj",
+                "apply_v1": True,
+                "apply_v2": True,
+                "apply_other": True,
+            }),
             [["apply", "/proj"]],
+        )
+        # Create v2 + apply v2 AND other non-v1 files (without dual-compat)
+        self.assertEqual(
+            build_cli_steps({
+                "action": "apply",
+                "path": "/proj",
+                "create_v2": True,
+                "apply_v1": False,
+                "apply_v2": True,
+                "apply_other": True,
+                "dual_compat": False,
+            }),
+            [["apply", "/proj", "--create-v2", "--exclude-v1"]],
         )
         # Create v2 + apply v2 only
         self.assertEqual(
@@ -72,7 +96,7 @@ class TestMigratorGUI(unittest.TestCase):
             }),
             [["apply", "/proj", "--create-v2"]],
         )
-        # Create v2 + apply both v1 and v2
+        # Create v2 + apply both v1, v2 and other files
         self.assertEqual(
             build_cli_steps({
                 "action": "apply",
@@ -80,6 +104,7 @@ class TestMigratorGUI(unittest.TestCase):
                 "create_v2": True,
                 "apply_v1": True,
                 "apply_v2": True,
+                "apply_other": True,
                 "dual_compat": True,
             }),
             [["create-v2", "/proj"], ["apply", "/proj", "--dual-compat"]],
@@ -117,6 +142,7 @@ class TestMigratorGUI(unittest.TestCase):
         self.assertIn('id="opt-create-v2"', html)
         self.assertIn('id="opt-apply-v1"', html)
         self.assertIn('id="opt-apply-v2" disabled', html)
+        self.assertIn('id="opt-apply-other"', html)
         self.assertIn('id="btn-apply"', html)
         self.assertIn('id="btn-rollback"', html)
         self.assertIn('id="btn-rollback-v2"', html)
@@ -184,6 +210,54 @@ class TestMigratorGUI(unittest.TestCase):
         self.assertEqual(res_rb_all["exit_code"], 0)
         self.assertIn("DummyOperator", v1_file.read_text(encoding="utf-8"))
         self.assertEqual(res_rb_all["status"]["total_backups"], 0)
+
+    def test_create_v2_and_apply_including_non_v1_files_without_dual_compat(self):
+        # Add files OUTSIDE any v1 directory (common DAG + shared lib)
+        common_dag = self.project_root / "dags" / "common_dag.py"
+        common_dag.write_text(
+            "from airflow.operators.dummy_operator import DummyOperator\n"
+            "t = DummyOperator(task_id='common')\n",
+            encoding="utf-8",
+        )
+        shared_lib = self.project_root / "libs" / "helper.py"
+        shared_lib.parent.mkdir(parents=True, exist_ok=True)
+        shared_lib.write_text(
+            "from airflow.operators.bash_operator import BashOperator\n",
+            encoding="utf-8",
+        )
+
+        # Create v2 + apply on v2 & non-v1 files WITHOUT dual_compat (v1 stays untouched)
+        res = execute_action({
+            "action": "apply",
+            "path": str(self.project_root),
+            "create_v2": True,
+            "apply_v1": False,
+            "apply_v2": True,
+            "apply_other": True,
+            "dual_compat": False,
+        })
+        self.assertEqual(res["exit_code"], 0)
+
+        v1_file = self.v1_dir / "my_dag.v1.py"
+        v2_file = self.project_root / "dags" / "product_a" / "v2" / "my_dag.v2.py"
+
+        # v1 untouched
+        self.assertIn("DummyOperator", v1_file.read_text(encoding="utf-8"))
+        # v2 migrated (pure v3, no AIRFLOW_V_3_0_PLUS)
+        self.assertIn("EmptyOperator", v2_file.read_text(encoding="utf-8"))
+        self.assertNotIn("AIRFLOW_V_3_0_PLUS", v2_file.read_text(encoding="utf-8"))
+        # Non-v1 files ALSO migrated (pure v3)
+        self.assertIn("EmptyOperator", common_dag.read_text(encoding="utf-8"))
+        self.assertNotIn("AIRFLOW_V_3_0_PLUS", common_dag.read_text(encoding="utf-8"))
+        self.assertIn("airflow.providers.standard.operators.bash", shared_lib.read_text(encoding="utf-8"))
+
+        # Full rollback deletes v2 AND restores common_dag & shared_lib
+        res_rb = execute_action({"action": "rollback", "path": str(self.project_root), "v2_only": False})
+        self.assertEqual(res_rb["exit_code"], 0)
+        self.assertFalse(v2_file.exists())
+        self.assertIn("DummyOperator", common_dag.read_text(encoding="utf-8"))
+        self.assertIn("airflow.operators.bash_operator", shared_lib.read_text(encoding="utf-8"))
+        self.assertEqual(res_rb["status"]["total_backups"], 0)
 
 
 if __name__ == "__main__":

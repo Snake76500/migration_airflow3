@@ -43,13 +43,36 @@ def build_cli_steps(payload: Dict[str, Any]) -> List[List[str]]:
         create_v2 = bool(payload.get("create_v2", False))
         apply_v1 = bool(payload.get("apply_v1", False))
         apply_v2 = bool(payload.get("apply_v2", False))
+        apply_other = bool(payload.get("apply_other", False))
 
-        if not create_v2 and not apply_v1 and not apply_v2:
-            raise ValueError("Sélectionnez au moins v1, v2 ou « Créer une version v2 ».")
+        if not create_v2 and not apply_v1 and not apply_v2 and not apply_other:
+            raise ValueError("Sélectionnez au moins une cible (v1, v2, hors v1/v2) ou « Créer une version v2 ».")
 
         steps: List[List[str]] = []
 
-        # Case 1: create v2 and apply ONLY on v2 -> single `apply --create-v2`
+        # Case A: include files outside v1/v2
+        if apply_other:
+            if create_v2 and apply_v2 and not apply_v1:
+                argv = ["apply", path, "--create-v2", "--exclude-v1"]
+                if dual_compat:
+                    argv.append("--dual-compat")
+                steps.append(argv)
+                return steps
+
+            if create_v2:
+                steps.append(["create-v2", path])
+
+            argv = ["apply", path]
+            if not apply_v1:
+                argv.append("--exclude-v1")
+            if not apply_v2:
+                argv.append("--exclude-v2")
+            if dual_compat:
+                argv.append("--dual-compat")
+            steps.append(argv)
+            return steps
+
+        # Case B: only versioned directories (v1 / v2)
         if create_v2 and apply_v2 and not apply_v1:
             argv = ["apply", path, "--create-v2"]
             if dual_compat:
@@ -57,13 +80,11 @@ def build_cli_steps(payload: Dict[str, Any]) -> List[List[str]]:
             steps.append(argv)
             return steps
 
-        # Otherwise create v2 first if requested
         if create_v2:
             steps.append(["create-v2", path])
 
-        # Apply target: v1, v2, or both
         if apply_v1 and apply_v2:
-            argv = ["apply", path]
+            argv = ["apply", path, "--v1-only", "--v2-only"]
             if dual_compat:
                 argv.append("--dual-compat")
             steps.append(argv)
@@ -467,6 +488,10 @@ def _render_html(initial_path: str) -> str:
                 <input type="checkbox" id="opt-apply-v2" disabled />
                 <span><strong>v2</strong></span>
               </label>
+              <label class="check-item">
+                <input type="checkbox" id="opt-apply-other" checked />
+                <span><strong>Autres fichiers (hors v1/v2)</strong></span>
+              </label>
             </div>
           </div>
         </div>
@@ -502,6 +527,7 @@ def _render_html(initial_path: str) -> str:
     const optCreateV2 = document.getElementById("opt-create-v2");
     const optApplyV1 = document.getElementById("opt-apply-v1");
     const optApplyV2 = document.getElementById("opt-apply-v2");
+    const optApplyOther = document.getElementById("opt-apply-other");
     const labelApplyV2 = document.getElementById("label-apply-v2");
 
     let lastStatus = {{ total_backups: 0, v2_backups: 0 }};
@@ -515,7 +541,7 @@ def _render_html(initial_path: str) -> str:
       if (!canSelectV2) {{
         optApplyV2.checked = false;
       }}
-      btnApply.disabled = !(optCreateV2.checked || optApplyV1.checked || optApplyV2.checked);
+      btnApply.disabled = !(optCreateV2.checked || optApplyV1.checked || optApplyV2.checked || optApplyOther.checked);
       btnRollback.disabled = !(lastStatus && lastStatus.total_backups > 0);
       btnRollbackV2.disabled = !(lastStatus && lastStatus.v2_backups > 0);
     }}
@@ -606,6 +632,7 @@ def _render_html(initial_path: str) -> str:
         create_v2: optCreateV2.checked,
         apply_v1: optApplyV1.checked,
         apply_v2: optCreateV2.checked && optApplyV2.checked,
+        apply_other: optApplyOther.checked,
       }});
     }});
 
@@ -625,7 +652,7 @@ def _render_html(initial_path: str) -> str:
       }});
     }});
 
-    [optCreateV2, optApplyV1, optApplyV2].forEach((cb) => cb.addEventListener("change", updateApplyControls));
+    [optCreateV2, optApplyV1, optApplyV2, optApplyOther].forEach((cb) => cb.addEventListener("change", updateApplyControls));
     pathInput.addEventListener("change", refreshStatus);
 
     document.getElementById("browse-btn").addEventListener("click", async () => {{

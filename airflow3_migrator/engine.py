@@ -5,7 +5,7 @@ Migration Engine: Coordinates analysis, rule execution, diff generation, and mod
 import difflib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Set, Tuple
 
 from .rules.base import BaseRule, MigrationIssue, IssueSeverity
 from .rules import get_all_rules
@@ -55,11 +55,17 @@ class MigrationSummary:
 class MigrationEngine:
     """Orchestrates scanning, detection, and application of Airflow 3 migrations."""
 
-    def __init__(self, root_path: str, rules: Optional[List[BaseRule]] = None, dual_compat: bool = True):
+    def __init__(
+        self,
+        root_path: str,
+        rules: Optional[List[BaseRule]] = None,
+        dual_compat: bool = True,
+        exclude_paths: Optional[Set[Path]] = None,
+    ):
         self.root_path = Path(root_path).resolve()
         self.dual_compat = dual_compat
         self.rules = rules or get_all_rules(dual_compat=dual_compat)
-        self.scanner = ProjectScanner(str(self.root_path))
+        self.scanner = ProjectScanner(str(self.root_path), exclude_paths=exclude_paths)
         self.backup_mgr = BackupManager(str(self.root_path))
 
 
