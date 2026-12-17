@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional
 
 from .backup import BackupManager
+from .compat_cleaner import clean_dual_compat_project, CleanCompatResult
 from .engine import MigrationEngine
 from .gui import launch_gui
 from .reporter import MigrationReporter
@@ -129,6 +130,33 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Appliquer sur tout le projet (v1 + fichiers hors v1/v2) en ignorant uniquement les répertoires 'v2' dans 'dags'",
+    )
+    apply_parser.add_argument(
+        "--clean-compat",
+        action="store_true",
+        default=False,
+        help="Supprimer également les blocs de rétrocompatibilité Airflow 2/3 (AIRFLOW_V_3_0_PLUS) après application",
+    )
+
+    # Command: clean-compat (strip Airflow 2/3 dual-compat code -> pure Airflow 3)
+    clean_parser = subparsers.add_parser(
+        "clean-compat",
+        help="Supprimer le code de rétrocompatibilité Airflow 2/3 (AIRFLOW_V_3_0_PLUS) pour ne garder que du code pur Airflow 3",
+    )
+    clean_parser.add_argument("path", nargs="?", default=".", help="Chemin du projet (défaut: .)")
+    clean_parser.add_argument("--dry-run", action="store_true", help="Simuler sans modifier les fichiers")
+    clean_parser.add_argument("--no-backup", action="store_true", help="Ne pas créer de sauvegarde avant nettoyage")
+    clean_parser.add_argument(
+        "--exclude-v1",
+        action="store_true",
+        default=False,
+        help="Ignorer les répertoires 'v1' dans 'dags'",
+    )
+    clean_parser.add_argument(
+        "--exclude-v2",
+        action="store_true",
+        default=False,
+        help="Ignorer les répertoires 'v2' dans 'dags'",
     )
 
     # Command: create-v2 (duplicate dags/**/v1 -> dags/**/v2 and rename files)
@@ -257,6 +285,41 @@ def _print_v2_result(result: V2CreationResult, dry_run: bool = False) -> None:
     if not dry_run and result.backup_path:
         print(f"📦 Sauvegarde créée dans : {result.backup_path}")
         print("   (Pour annuler à tout moment : python migrate.py rollback)")
+
+
+def _print_clean_compat_result(result: CleanCompatResult, dry_run: bool = False) -> None:
+    prefix = "[DRY-RUN] " if dry_run else ""
+    if not result.files_modified:
+        print(f"✓ {prefix}Aucun code de rétrocompatibilité Airflow 2/3 à nettoyer ({result.files_scanned} fichier(s) scanné(s)).")
+        return
+
+    for fpath in result.files_modified:
+        print(f"🧹 {prefix}Nettoyé : {fpath}")
+
+    print(
+        f"\n✅ {prefix}{len(result.files_modified)} fichier(s) nettoyé(s) "
+        f"({result.total_changes} bloc(s)/expression(s) de rétrocompatibilité supprimé(s))."
+    )
+    if not dry_run and result.backup_path:
+        print(f"📦 Sauvegarde créée dans : {result.backup_path}")
+        print("   (Pour annuler à tout moment : python migrate.py rollback)")
+
+
+def handle_clean_compat(args: argparse.Namespace) -> int:
+    exclude_paths = set()
+    if getattr(args, "exclude_v1", False):
+        exclude_paths.update(find_v1_dirs(args.path))
+    if getattr(args, "exclude_v2", False):
+        exclude_paths.update(find_v2_dirs(args.path))
+
+    result = clean_dual_compat_project(
+        args.path,
+        dry_run=getattr(args, "dry_run", False),
+        create_backup=not getattr(args, "no_backup", False),
+        exclude_paths=exclude_paths or None,
+    )
+    _print_clean_compat_result(result, dry_run=getattr(args, "dry_run", False))
+    return 0
 
 
 def handle_create_v2(args: argparse.Namespace) -> int:
@@ -515,7 +578,12 @@ def main(argv=None) -> int:
     elif args.command == "report":
         return handle_report(args)
     elif args.command == "apply":
-        return handle_apply(args)
+        rc = handle_apply(args)
+        if rc == 0 and getattr(args, "clean_compat", False):
+            return handle_clean_compat(args)
+        return rc
+    elif args.command == "clean-compat":
+        return handle_clean_compat(args)
     elif args.command == "create-v2":
         return handle_create_v2(args)
     elif args.command == "rollback":

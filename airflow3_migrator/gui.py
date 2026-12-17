@@ -101,6 +101,14 @@ def build_cli_steps(payload: Dict[str, Any]) -> List[List[str]]:
 
         return steps
 
+    if action == "clean-compat":
+        argv = ["clean-compat", path]
+        if payload.get("exclude_v1"):
+            argv.append("--exclude-v1")
+        if payload.get("exclude_v2"):
+            argv.append("--exclude-v2")
+        return [argv]
+
     if action == "rollback":
         argv = ["rollback", path]
         if payload.get("v2_only"):
@@ -497,6 +505,7 @@ def _render_html(initial_path: str) -> str:
         </div>
         <div class="card-footer">
           <button type="button" class="primary" id="btn-apply">⚡ Lancer l'apply</button>
+          <button type="button" id="btn-clean-compat">🧹 Nettoyer rétrocompat (v3 pur)</button>
           <button type="button" class="danger" id="btn-rollback" disabled>↩️ Rollback</button>
           <button type="button" id="btn-rollback-v2" disabled>↩️ Rollback v2 seul</button>
         </div>
@@ -520,6 +529,7 @@ def _render_html(initial_path: str) -> str:
     const openReportLink = document.getElementById("open-report-link");
     const btnReport = document.getElementById("btn-report");
     const btnApply = document.getElementById("btn-apply");
+    const btnCleanCompat = document.getElementById("btn-clean-compat");
     const btnRollback = document.getElementById("btn-rollback");
     const btnRollbackV2 = document.getElementById("btn-rollback-v2");
 
@@ -582,6 +592,7 @@ def _render_html(initial_path: str) -> str:
     async function runPayload(payload) {{
       btnReport.disabled = true;
       btnApply.disabled = true;
+      btnCleanCompat.disabled = true;
       btnRollback.disabled = true;
       btnRollbackV2.disabled = true;
       execBadge.className = "pill warn";
@@ -610,6 +621,7 @@ def _render_html(initial_path: str) -> str:
         consoleOutput.textContent = String(err);
       }} finally {{
         btnReport.disabled = false;
+        btnCleanCompat.disabled = false;
         updateApplyControls();
       }}
     }}
@@ -633,6 +645,14 @@ def _render_html(initial_path: str) -> str:
         apply_v1: optApplyV1.checked,
         apply_v2: optCreateV2.checked && optApplyV2.checked,
         apply_other: optApplyOther.checked,
+      }});
+    }});
+
+    btnCleanCompat.addEventListener("click", () => {{
+      runPayload({{
+        action: "clean-compat",
+        path: pathInput.value.trim() || ".",
+        exclude_v1: !optApplyV1.checked,
       }});
     }});
 

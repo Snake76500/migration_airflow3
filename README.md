@@ -176,7 +176,17 @@ else:
 
 ---
 
-### 4. Restaurer une sauvegarde (Rollback)
+### 4. Nettoyer la rétrocompatibilité (Airflow 3 pur)
+Une fois la migration vers Airflow 3 terminée, supprimez les blocs `if AIRFLOW_V_3_0_PLUS:`, les en-têtes `try/except ImportError`, les alias bidirectionnels inutilisés (`EmptyOperator as DummyOperator`, `Asset as Dataset`) et les expressions ternaires pour ne garder que du code pur Airflow 3 (avec sauvegarde automatique pour rollback) :
+```bash
+python3 migrate.py clean-compat /chemin/vers/votre/projet
+python3 migrate.py clean-compat /chemin/vers/votre/projet --dry-run
+python3 migrate.py clean-compat /chemin/vers/votre/projet --exclude-v1
+```
+
+---
+
+### 5. Restaurer une sauvegarde (Rollback)
 Si vous souhaitez annuler la migration appliquée (et les répertoires `v2` éventuellement créés) :
 ```bash
 # Annule toutes les opérations sauvegardées (apply + create-v2)
